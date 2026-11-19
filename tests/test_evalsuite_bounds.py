@@ -149,33 +149,53 @@ class PlacementTest(unittest.TestCase):
             for position, (a, b) in enumerate(zip(new_correct, new_mixed)):     # one object per distinct item: an unaltered position stays one
                 self.assertEqual(a is b, correct[position] is mixed[position], position)
 
-    def test_a_count_that_is_one_away_is_placed_at_the_truth_and_the_true_one_stays_positive(self):
-        seen = set()
+    def test_a_small_count_has_room_on_one_side_only_and_the_relation_follows_side_and_verdict(self):
         for trial, case, correct, mixed, new_correct, new_mixed in self.draws():
-            false = new_mixed[0]
-            self.assertEqual(false['bound']['placement'], 'at_truth')
-            self.assertEqual((false['bound']['relation'], false['bound']['value']), ('more_than', 2))        # T = 2, S = 3
-            true = new_correct[0]
-            self.assertEqual(true['bound']['placement'], 'outside')
-            self.assertGreaterEqual(true['bound']['value'], 1)
-            seen.add(true['bound']['relation'])
-            self.assertFalse(bound_relation.holds(false['bound']['relation'], 2, false['bound']['value']))
-            self.assertTrue(bound_relation.holds(false['bound']['relation'], 3, false['bound']['value']))
-        self.assertEqual(seen, {'more_than', 'less_than'})         # T = 2 has room on both sides
+            # T = 2: the radius is 2 (the least for a count), so a bound below would be T - 3 < 1: only the window above, [5, 5]
+            true, false = new_correct[0]['bound'], new_mixed[0]['bound']        # the false one states 3
+            self.assertEqual((true['placement'], true['value'], true['relation']), ('above', 5, 'less_than'))
+            self.assertEqual((false['placement'], false['value'], false['relation']), ('above', 5, 'more_than'))
+            self.assertTrue(bound_relation.holds('less_than', 2, 5) and not bound_relation.holds('more_than', 2, 5))
 
-    def test_first_at_the_first_and_the_last_meeting_uses_the_relation_that_has_room(self):
+    def test_first_at_the_first_and_the_last_meeting_uses_the_side_that_has_room(self):
         for trial, case, correct, mixed, new_correct, new_mixed in self.draws():
-            # position 2: first at MEETINGS[0] in the correct report: only `before` has room (nothing is earlier)
-            # (its value T is the first meeting; the claim of the mixed report states a later date, and is false)
-            self.assertEqual(new_correct[2]['bound']['relation'], 'before')
-            self.assertGreater(new_correct[2]['bound']['value'], MEETINGS[0])
-            # position 3: first at the last meeting (true in both reports): only `after` has room
-            self.assertEqual(new_correct[3]['bound']['relation'], 'after')
-            self.assertLess(new_correct[3]['bound']['value'], MEETINGS[-1])
-            self.assertIn(new_correct[3]['bound']['value'], MEETINGS)
-            false = new_mixed[2]
-            self.assertEqual(false['bound']['relation'], 'after')           # S is later than T
-            self.assertIn(false['bound']['placement'], ('between', 'at_truth'))
+            # position 2: first at MEETINGS[0]: nothing is earlier, so only above (3 meetings, beyond the radius of 3 meetings)
+            for item, relation in ((new_correct[2], 'before'), (new_mixed[2], 'after')):       # true: before; false: after
+                self.assertEqual((item['bound']['placement'], item['bound']['relation']), ('above', relation))
+                self.assertIn(item['bound']['value'], MEETINGS[4:7])
+            # position 3: first at the last meeting (true in both reports): only below
+            self.assertEqual((new_correct[3]['bound']['placement'], new_correct[3]['bound']['relation']), ('below', 'after'))
+            self.assertIn(new_correct[3]['bound']['value'], MEETINGS[5:8])
+
+    def test_a_total_has_both_sides_chosen_by_chance_whatever_its_verdict_and_every_bound_lies_beyond_the_radius(self):
+        sides = collections.Counter()
+        for trial, case, correct, mixed, new_correct, new_mixed in self.draws(200):
+            # T = 300,000, the readers' values 307,000 and the truth: R = 75,000 (a quarter of T), M = 37,500
+            for item, verdict in ((new_correct[1], 'true'), (new_mixed[5], 'false')):
+                bound = item['bound']
+                if verdict == 'false':
+                    continue
+                sides[bound['placement']] += 1
+                if bound['placement'] == 'below':
+                    self.assertTrue(187500 <= bound['value'] <= 224999, bound)
+                    self.assertEqual(bound['relation'], 'more_than')
+                else:
+                    self.assertTrue(375001 <= bound['value'] <= 412500, bound)
+                    self.assertEqual(bound['relation'], 'less_than')
+            false = new_mixed[5]['bound']           # the largest payment, false (45,000 stated, T 50,000, readers 49,500): R = 12,500
+            self.assertIn(false['placement'], ('below', 'above'))
+            self.assertEqual(false['relation'], 'less_than' if false['placement'] == 'below' else 'more_than')
+            self.assertTrue(false['value'] < 50000 - 12500 or false['value'] > 50000 + 12500)
+        self.assertTrue(70 <= sides['below'] <= 130 and sides['below'] + sides['above'] == 200, sides)
+
+    def test_a_reader_beyond_a_quarter_of_the_truth_widens_the_radius(self):
+        window = minutes_bounds.window
+        self.assertEqual(window('money', 100000, [], MEETINGS), {'below': (62500, 74999), 'above': (125001, 137500)})      # R = 25,000, M = 12,500
+        wide = window('money', 100000, [200000], MEETINGS)         # a reader at 200,000: R = 100,000, M = 50,000
+        self.assertEqual(wide['above'], (200001, 250000))
+        self.assertEqual(wide['below'], (1, -1))                   # no room below: the window is empty
+        self.assertEqual(window('count', 2, [], MEETINGS)['above'], (5, 5))
+        self.assertEqual(window('count', 40, [43.5], MEETINGS), {'below': (40 - 10 - 5, 40 - 10 - 1), 'above': (51, 55)})
 
     def test_the_text_of_a_bound_statement(self):
         case, correct, mixed = synthetic()
@@ -217,36 +237,14 @@ class PlacementTest(unittest.TestCase):
             case['base']['count|%s|%s' % (NAME, MEETINGS[3])] = 'none'
             minutes_bounds.transform(case, correct, mixed, random.Random(1))
         case, correct, mixed = synthetic()
+        with self.assertRaises(generate.GenerationError):          # a truth that is a float has no whole figure to place a bound against
+            case['base']['count|%s|%s' % (NAME, MEETINGS[3])] = 2.5
+            minutes_bounds.transform(case, correct, mixed, random.Random(1))
+        case, correct, mixed = synthetic()
         bare = dict(correct[0])
         bare.pop('_bound_parts')
         with self.assertRaises(generate.GenerationError):
             minutes_bounds.transform(case, [bare] + correct[1:], [bare] + mixed[1:], random.Random(1))
-
-
-class WidthSourceTest(unittest.TestCase):
-    def sources_of(self, readers_like_the_truth):
-        case, correct, mixed = synthetic()
-        if readers_like_the_truth:
-            case['readers'] = {name: {'base': dict(case['base']), 'unknowns': {}} for name in case['readers']}
-        minutes_bounds.transform(case, correct, mixed, random.Random(2))
-        return collections.Counter(minutes_bounds.State.last_sources)
-
-    def test_a_true_row_takes_its_width_from_its_own_readers_first(self):
-        # four positions are altered (their true row is paired with the false one), the total and the last `first` are not
-        self.assertEqual(self.sources_of(False), {'paired': 4, 'readers': 2})
-
-    def test_without_a_reader_figure_the_width_comes_from_the_kind_then_a_relative_width_and_never_across_units(self):
-        found = self.sources_of(True)
-        self.assertEqual(found['paired'], 4)
-        self.assertEqual(found['kind_unit'], 1)          # the `first` at the last meeting: the false `first` of the book
-        self.assertEqual(found['relative'], 1)           # the total: a false largest payment of the same unit (money), scaled by T
-        case, correct, mixed = synthetic()
-        case['readers'] = {name: {'base': dict(case['base']), 'unknowns': {}} for name in case['readers']}
-        # no false statement of the unit of the total (money) left: nothing may be borrowed from a count or a date
-        keep = [i for i, c in enumerate(correct) if c['_bound_parts']['kind'] != 'largest']
-        correct2, mixed2 = [correct[i] for i in keep], [mixed[i] for i in keep]
-        with self.assertRaisesRegex(generate.GenerationError, 'No false statement of the unit money'):
-            minutes_bounds.transform(case, correct2, mixed2, random.Random(2))
 
 
 class GiveawayTest(unittest.TestCase):
@@ -264,25 +262,63 @@ class GiveawayTest(unittest.TestCase):
         self.assertEqual(S.giveaway({('k', 3, 1000): {'supported': 9}, ('k', 3, 5000): {'refuted': 9}}), [])
 
 
+class DistanceBarsTest(unittest.TestCase):
+    def points(self, near_true=False, one_digit_true=False, count=200):
+        rng = random.Random(5)
+        out = []
+        for n in range(count):
+            true = n % 3 != 0                                                # about two thirds supported, as in the books
+            far = (rng.random() < 0.9) if (true != near_true) else (rng.random() < 0.1)       # a leak: the verdict follows the distance
+            r = rng.uniform(0.5, 1.0) if far else rng.uniform(0.01, 0.2)
+            one = (rng.random() < 0.9) if (true and one_digit_true) else (rng.random() < 0.3)
+            out.append(['supported' if true else 'refuted', r, one, [r * 1.1, r * 0.9]])
+        return out
+
+    def test_no_leak_passes_and_a_planted_distance_or_roundness_leak_is_flagged(self):
+        rng = random.Random(1)
+        fair = [['supported' if rng.random() < 0.7 else 'refuted', rng.uniform(0.01, 1.0), rng.random() < 0.3,
+                 [rng.uniform(0.01, 1.0)]] for _ in range(400)]
+        measures, failures = S.distance_bars(fair)
+        self.assertEqual(failures, [], measures)
+        # true bounds far, false near (the finding of code review 1)
+        measures, failures = S.distance_bars(self.points())
+        self.assertTrue(any(f.startswith('(i) distance_from_the_truth') for f in failures), failures)
+        self.assertTrue(any(f.startswith('(i) distance_from_a_reader_figure') for f in failures), failures)
+        # one significant digit: every such bound is true, while the others are half true
+        rng = random.Random(2)
+        rounded = [['supported', rng.uniform(0.1, 1), True, [0.5]] for _ in range(100)] + [
+            ['supported' if n % 2 else 'refuted', rng.uniform(0.1, 1), False, [0.5]] for n in range(200)]
+        _, failures = S.distance_bars(rounded)
+        self.assertTrue(any(f.startswith('(ii)') for f in failures), failures)
+
+
 class RecountTest(unittest.TestCase):
     def row(self, **changes):
         row = {'id': 'C01', 'verdict': 'supported', 'verdict8': 'supported', 'relation': 'more_than', 'bound': 100, 'truth': 150,
-               'stated': 150, 'readers': {'r1': 120, 'r2': 'none'}, 'placement': 'outside'}
+               'stated': 150, 'readers': {'r1': 120, 'r2': 'none'}, 'placement': 'below'}
         row.update(changes)
         return row
 
-    def test_a_reader_with_no_value_says_refuted_on_a_true_row_as_in_edition_8(self):
+    def test_a_reader_with_no_value_says_refuted_exactly_as_in_edition_8(self):
         self.assertEqual(minutes_bounds.recount({'correct': [self.row()]}), [])
         self.assertEqual(bound_relation.holds('more_than', 'none', 100), False)
-        # a reader lured by the bound on a true row, with a typed value, is a problem; one whose value does not read as the truth is not
+        # a reader with a typed value on the other side of the bound from the truth has a verdict lure: a problem on any row
         self.assertTrue(minutes_bounds.recount({'correct': [self.row(readers={'r1': 90})]}))
-        # an untyped value that would not say refuted (here it is the stated figure) is a problem
-        self.assertTrue(minutes_bounds.recount({'correct': [self.row(readers={'r1': 'none', 'r2': 150})]}) == [])
+        false = self.row(verdict='refuted', verdict8='refuted', relation='less_than', stated=170, readers={'r1': 120, 'r2': 'none'})
+        self.assertEqual(minutes_bounds.recount({'mixed': [false]}), [])
+        self.assertTrue(minutes_bounds.recount({'mixed': [dict(false, readers={'r1': 90})]}))
+        # a reader with no value like the truth that did not say refuted in edition 8 (here its value is the stated figure) is a problem
         self.assertTrue(minutes_bounds.recount({'correct': [self.row(readers={'r1': '150'}, stated='150')]}))
 
-    def test_a_one_directional_book_is_valid_there_is_no_test_of_a_quarter(self):
-        rows = [self.row(id=f'C{n:02d}') for n in range(24)]          # every true statement points up
-        self.assertEqual(minutes_bounds.recount({'correct': rows}), [])
+    def test_the_bound_is_not_the_truth_and_is_on_the_side_it_says(self):
+        self.assertTrue(minutes_bounds.recount({'correct': [self.row(bound=150, relation='more_than')]}))
+        self.assertTrue(minutes_bounds.recount({'correct': [self.row(placement='above')]}))
+        self.assertTrue(minutes_bounds.recount({'correct': [self.row(placement='outside')]}))
+        self.assertEqual(minutes_bounds.recount({'correct': [self.row(placement='above', bound=200, relation='less_than', readers={})]}), [])
+
+    def test_a_verdict_that_is_not_edition_8s_is_a_problem(self):
+        self.assertTrue(minutes_bounds.recount({'correct': [self.row(verdict8='refuted')]}))
+        self.assertTrue(minutes_bounds.recount({'correct': [self.row(relation='less_than')]}))
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -348,7 +384,7 @@ def stub_family():
 def bound_row(relation='more_than', value=2950000, state='supported', lures=None, **changes):
     row = {'claim_id': 'C01', 'variant': 'mixed', 'semantic_state': state, 'claim_kind': 'stub', 'query': {'kind': 'stub'},
            'value_form': 'integer', 'derivation': {'worlds': 1, 'worlds_where_true': int(state == 'supported')},
-           'bound': {'relation': relation, 'value': value, 'placement': 'outside', 'against': TRUTH},
+           'bound': {'relation': relation, 'value': value, 'placement': 'below', 'against': TRUTH},
            'lure_states': {'r1': 'refuted', 'r2': 'refuted'} if lures is None else lures}
     row.update(changes)
     return row
@@ -577,8 +613,10 @@ class BoundsDossierTest(unittest.TestCase):
             self.assertNotIn('stated', a['derivation'])
             self.assertEqual((a['derivation']['feasible_min'], a['derivation']['feasible_max']),
                              (b['derivation']['feasible_min'], b['derivation']['feasible_max']))
-            self.assertIn(a['bound']['placement'], ('outside', 'between', 'at_truth'))
-            self.assertEqual(a['bound']['placement'] == 'outside', a['semantic_state'] == 'supported')
+            self.assertIn(a['bound']['placement'], ('below', 'above'))
+            below, true = a['bound']['placement'] == 'below', a['semantic_state'] == 'supported'
+            self.assertEqual(a['bound']['relation'], {(True, True): 'more_than', (False, True): 'less_than',
+                                                      (True, False): 'less_than', (False, False): 'more_than'}[(below, true)])
 
     def test_the_recount_holds_the_checker_accepts_the_key_and_every_statement_parses_back(self):
         key = self.bound['key']
@@ -596,12 +634,26 @@ class BoundsDossierTest(unittest.TestCase):
             shutil.rmtree(folder, ignore_errors=True)
 
     def test_an_old_checker_refuses_the_key(self):
-        """A checker without the bounds (the one of edition 8) reads `derivation.stated` and refuses a bound row."""
-        key = self.bound['key']
-        row = key['expectations'][0]
-        derivation = row['derivation']
-        self.assertNotIn('stated', derivation)         # what the old `check_row` refuses on, with "no stated value"
-        self.assertTrue(derivation.get('worlds', 1) != 1 or 'stated' not in derivation)
+        """The checker of edition 8 itself (`git archive e36c1d7b`) refuses a bound key: it reads `derivation.stated`, which a bound row has not."""
+        done = subprocess.run(['git', 'rev-parse', '--verify', '-q', 'e36c1d7b^{commit}'], cwd=ROOT, capture_output=True, text=True)
+        if done.returncode != 0:
+            self.skipTest('commit e36c1d7b is not in this repository: the checker of edition 8 cannot be extracted')
+        folder = Path(tempfile.mkdtemp(prefix='bounds-old-checker-', dir=ROOT / 'tmp'))
+        try:
+            archive = subprocess.run(['git', 'archive', 'e36c1d7b', 'evalsuite'], cwd=ROOT, capture_output=True)
+            self.assertEqual(archive.returncode, 0, archive.stderr[-300:])
+            subprocess.run(['tar', '-x', '-C', str(folder)], input=archive.stdout, check=True)
+            self.assertNotIn('bound_relation', (folder / 'evalsuite/check_shown.py').read_text(encoding='utf-8'))
+            sealed = S.seal(self.bound['key'], folder / 'keys')
+            code = ('import sys; sys.dont_write_bytecode = True; sys.path.insert(0, "evalsuite"); import check_shown as c\n'
+                    'try:\n    c.read_keys(sys.argv[1]); print("ACCEPTED")\nexcept c.Refusal as error:\n    print("REFUSED", error)\n')
+            run = subprocess.run([sys.executable, '-c', code, str(sealed)], cwd=folder, capture_output=True, text=True,
+                                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+            self.assertEqual(run.returncode, 0, run.stderr[-300:])
+            self.assertTrue(run.stdout.startswith('REFUSED'), run.stdout)
+            self.assertIn('no stated value', run.stdout)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 class OutputStaysTheSameTest(unittest.TestCase):

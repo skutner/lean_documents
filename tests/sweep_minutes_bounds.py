@@ -15,11 +15,15 @@ stated-figure twin), and then:
   - the recount (a) to (d) of `minutes_bounds.recount` holds for the rows as the interpreter gives them (truth and every reader's value);
   - every bound statement of the reports is parsed back, by a reader written here from the inventory (`INVENTORY`) and not from
     `minutes_bounds.py`, to the subject, the meeting(s), the relation and the bound of its key row.
-  It prints, and writes to FILE, counts only: placements, the verdict and value lures of each flawed reader, and the granularity
-  measure of the plan's changes E2, E12 and E14: a giveaway cell is 10 distinct bounds or more of one verdict and none of the other, for one
-  claim kind, decade of the truth and granularity of the bound (a bound that stands in both reports counts once), where the absent verdict is
-  expected to have 3 bounds or more under independence; the sweep fails on any). It also prints the relation by report and verdict, which
-  source gave the width of each true bound, and the seeds the bounds mode refused. Exit status 0 when `failures` is empty.
+  It prints, and writes to FILE, counts only: placements, the verdict and value lures of each flawed reader, the relation by report and
+  verdict, the seeds the bounds mode refused, and the measures of the plan's changes E2, E12, E14 and E16, over the distinct bounds (a bound
+  that stands in both reports counts once; dates are left out):
+    - a giveaway cell is 10 bounds or more of one verdict and none of the other, for one claim kind, decade of the truth and granularity,
+      where the absent verdict is expected to have 3 bounds or more under independence;
+    - distance (E16): split at the pooled median of |B - T| / T, each half's supported share is within 10 points of the overall share, and
+      the same for |B - F| / F pooled over every typed reader figure F; bounds with one significant digit and bounds with more digits are
+      each within 10 points too.
+  The sweep fails on any of these, and on a seed the bounds mode refuses. Exit status 0 when `failures` is empty.
 
 CAMPAIGN (`--campaign`): one dossier of the seed, as a stand-in campaign (the unchanged runner with stand-in agents, then the checker): the
   truth as the value gives no row that is wrong, withheld or verdict_only; a value written as a bound is verdict_only (format); the bare bound
@@ -58,7 +62,8 @@ import minutes_bounds  # noqa: E402
 import run_blind  # noqa: E402
 import test_evalsuite_big_minutes as T  # noqa: E402
 
-FIRST_SEED = 5301
+FIRST_SEED = 6301          # not 4301-4320 (the first sweep), 5301-5320 (the second) or any seed a probe uses
+BAR_POINTS = 10             # percentage points: how far a group's supported share may be from the overall share
 GIVEAWAY_ROWS = 10
 EXPECTED_ABSENT = 3
 INV = T.INV
@@ -273,6 +278,40 @@ def giveaway(cells):
     return out
 
 
+def share(verdicts):
+    return 100 * sum(v == 'supported' for v in verdicts) / len(verdicts) if verdicts else None
+
+
+def distance_bars(points):
+    """The bars of change E16, over the distinct numeric bounds `points` ([verdict, |B - T| / T, one significant digit, [|B - F| / F]]):
+    (i) split at the pooled median of |B - T| / T, the supported share of each half is within BAR_POINTS percentage points of the overall
+    share, and the same for |B - F| / F pooled over every typed reader figure F; (ii) bounds with one significant digit and bounds with
+    more: each group's supported share is within BAR_POINTS of the overall share. Returns (measures, failures)."""
+    measures, failures = {}, []
+    overall = share([p[0] for p in points])
+    measures['bounds'], measures['supported_share'] = len(points), overall
+
+    def halves(name, pairs):
+        ordered = sorted(r for _, r in pairs)
+        median = ordered[len(ordered) // 2] if len(ordered) % 2 else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2
+        low, high = [v for v, r in pairs if r <= median], [v for v, r in pairs if r > median]
+        whole = share([v for v, _ in pairs])
+        measures[name] = {'points': len(pairs), 'median': median, 'overall': whole, 'nearer_half': share(low), 'farther_half': share(high)}
+        for label, group in (('nearer', low), ('farther', high)):
+            if group and abs(share(group) - whole) > BAR_POINTS:
+                failures.append(f'(i) {name}: the {label} half is {share(group):.1f}% supported against {whole:.1f}% overall')
+    if points:
+        halves('distance_from_the_truth', [(p[0], p[1]) for p in points])
+        halves('distance_from_a_reader_figure', [(p[0], r) for p in points for r in p[3]])
+        one, more = [p[0] for p in points if p[2]], [p[0] for p in points if not p[2]]
+        measures['one_significant_digit'] = {'bounds': len(one), 'supported_share': share(one), 'more_digits': len(more),
+                                             'more_supported_share': share(more)}
+        for label, group in (('one significant digit', one), ('more digits', more)):
+            if group and abs(share(group) - overall) > BAR_POINTS:
+                failures.append(f'(ii) {label}: {share(group):.1f}% supported against {overall:.1f}% overall')
+    return measures, failures
+
+
 # ---------- One seed ----------
 
 def build(seed, bounds):
@@ -295,11 +334,10 @@ def one_seed(seed):
     row = {'seed': seed, 'problems': []}
     try:
         bound = build(seed, True)
-        width_sources = list(minutes_bounds.State.last_sources)
         twin = build(seed, False)
     except generate.GenerationError as error:
         row['problems'].append(f'generation refused: {error}')
-        row.update(refused=True, parsed=0, placements=[], relations=[], lures=[], cells=[], cells_distinct=[], untyped=[], sources=[])
+        row.update(refused=True, parsed=0, placements=[], relations=[], lures=[], cells=[], cells_distinct=[], untyped=[], points=[])
         return row
     sources = lambda built: {n: t for n, t in built['files'].items() if n.startswith('sources/')}  # noqa: E731
     if sources(bound) != sources(twin):
@@ -333,7 +371,6 @@ def one_seed(seed):
     row['parsed'] = parsed
     row['problems'] += [f'parse-back {p}' for p in problems]
     row.update(tally(reports, keyb))
-    row['sources'] = sorted(collections.Counter(width_sources).items())
     return row
 
 
@@ -344,7 +381,7 @@ def tally(reports, key):
     lures = collections.Counter()
     cells, distinct = collections.Counter(), collections.Counter()
     untyped = collections.Counter()
-    seen = set()
+    seen, points = set(), []
     for name, rows in reports.items():
         for r in rows:
             placements[(r['verdict'], r['placement'])] += 1
@@ -362,12 +399,17 @@ def tally(reports, key):
                 if again not in seen:
                     seen.add(again)
                     distinct[cell] += 1
+                    # for the distance bars: the verdict, |B - T| / T, one significant digit, and |B - F| / F over every typed reader figure
+                    figures = [v for v in r['readers'].values() if minutes_bounds.is_number(v) and v >= 1]
+                    points.append([r['verdict'], round(abs(r['bound'] - r['truth']) / r['truth'], 6),
+                                   len(str(r['bound']).rstrip('0')) == 1,
+                                   [round(abs(r['bound'] - v) / v, 6) for v in figures]])
     return {'placements': [[a, b, n] for (a, b), n in sorted(placements.items())],
             'relations': [[a, b, c, n] for (a, b, c), n in sorted(relations.items())],
             'lures': [[a, b, c, n] for (a, b, c), n in sorted(lures.items())],
             'cells': [[a, b, c, d, n] for (a, b, c, d), n in sorted(cells.items())],
             'cells_distinct': [[a, b, c, d, n] for (a, b, c, d), n in sorted(distinct.items())],
-            'untyped': [[a, b, n] for (a, b), n in sorted(untyped.items())]}
+            'untyped': [[a, b, n] for (a, b), n in sorted(untyped.items())], 'points': points}
 
 
 def sweep(args):
@@ -377,12 +419,11 @@ def sweep(args):
     failures = [f'seed {r["seed"]}: {p}' for r in rows for p in r['problems']]
     placements, lures, untyped = collections.Counter(), collections.Counter(), collections.Counter()
     cells, distinct = collections.defaultdict(dict), collections.defaultdict(dict)
-    relations, sources = collections.Counter(), collections.Counter()
+    relations, points = collections.Counter(), []
     for r in rows:
         for report, verdict, direction, n in r['relations']:
             relations[f'{report}/{verdict}/{direction}'] += n
-        for source, n in r['sources']:
-            sources[source] += n
+        points += r['points']
         for a, b, n in r['placements']:
             placements[f'{a}/{b}'] += n
         for reader, what, verdict, n in r['lures']:
@@ -397,11 +438,14 @@ def sweep(args):
     if giveaways:
         failures.append(f'{len(giveaways)} giveaway cells: {giveaways[:5]}')
     refused = [r['seed'] for r in rows if r.get('refused')]
+    measures, bar_failures = distance_bars(points)
+    failures += [f'bars of E16: {line}' for line in bar_failures]
     result = {'seeds': seeds, 'seeds_ok': sum(not r['problems'] for r in rows), 'statements_parsed_back': sum(r['parsed'] for r in rows),
               'failures': failures, 'placements': dict(sorted(placements.items())), 'reader_lures': dict(sorted(lures.items())),
               'values_not_typed_like_the_truth': dict(sorted(untyped.items())),
               'refused_by_the_bounds_mode': refused, 'relation_by_report_and_verdict': dict(sorted(relations.items())),
-              'width_source_of_true_bounds': dict(sorted(sources.items())),
+              'distance_bars': measures, 'distance_points': [[v, r, one, figures] for v, r, one, figures in points],
+              'distance_points_columns': ['verdict', '|B-T|/T', 'one_significant_digit', '|B-F|/F over typed reader figures'],
               'giveaway_cells': giveaways, 'giveaway_cells_counting_every_row_for_information': giveaways_rows,
               'giveaway_rule': f'{GIVEAWAY_ROWS} distinct bounds or more of one verdict and none of the other, by claim kind, decade of the truth and granularity, '
                                f'and {EXPECTED_ABSENT} or more of the absent verdict expected under independence within the kind and decade',
@@ -410,8 +454,9 @@ def sweep(args):
                                                           for (kind, decade, grain), v in sorted(distinct.items())],
               'cells_columns': ['claim_kind', 'decade_of_truth', 'granularity', 'supported_rows', 'refuted_rows']}
     print(f'{len(seeds)} seeds: {result["seeds_ok"]} without a problem; {result["statements_parsed_back"]} statements parsed back; '
-          f'placements {result["placements"]}; refused {len(refused)}; width sources {result["width_source_of_true_bounds"]}; '
+          f'placements {result["placements"]}; refused {len(refused)}; '
           f'giveaway cells {len(giveaways)} (counting every row, for information: {len(giveaways_rows)})')
+    print(f'  distance bars: {measures}')
     print(f'  relation by report and verdict: {result["relation_by_report_and_verdict"]}')
     for name in sorted(lures):
         print(f'  lure {name}: {lures[name]}')

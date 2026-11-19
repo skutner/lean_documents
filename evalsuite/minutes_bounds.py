@@ -15,22 +15,22 @@ before `build` returns, and is left alone). The transform draws from a random st
 builder's source without drawing from it, so every draw edition 8 makes is edition 8's and `big_minutes.py` keeps its hash (a key's
 interpreter hash is the file's).
 
-The bound of each statement, by the verdict the statement has in edition 8 (`T` the truth, `S` the figure edition 8 stated):
+Where the bound lies is the same rule for both verdicts (`T` the truth, `S` the figure edition 8 stated): every bound lies outside the
+whole spread of plausible figures, so that no figure a reader of the book could reach, however flawed, is on the other side of it from
+`T`, and its distance from the figure and its roundness say nothing about the verdict.
 
-    false (S != T)   `between`: the bound is drawn from the values strictly between T and S that no flawed reader has (a reader's
-                     value other than T), and the relation points to S's side, so that T fails it and every reader whose value is S
-                     passes it. When no such value is left the bound is T itself (`at_truth`): T > T is false, S > T is true.
-    true  (S == T)   `outside`: the bound lies beyond every typed value (T and the readers' values) on the side the relation names,
-                     so that T and every typed reader pass it. The relation is `more_than` (`after`) with probability
-                     (k_more + 1) / (k + 2), k the false statements of the mixed report and k_more those with S > T, so that the
-                     word does not tell the verdict.
+    radius R         the largest |v - T| over the typed reader values v (readers whose value has the truth's type), and at least a
+                     quarter of T (and 2 for a count, 1,000 for pounds; for dates the largest distance in meetings, at least 3)
+    side             below or above T, one half each, drawn for every statement whatever its verdict from the bounds stream; where one
+                     side has no room (no admissible bound of at least 1, no meeting) the other is used, decided by T and R only
+    window           below [T - R - M, T - R - 1], above [T + R + 1, T + R + M], M = max(1, ceil(R / 2)) (dates: 3 meetings); the bound
+                     is the coarsest round number in the window (`MONEY_GRAINS`, `COUNT_GRAINS`), a meeting drawn uniformly for dates
+    relation         from side and verdict: true and below `more_than`; true and above `less_than`; false and below `less_than`; false
+                     and above `more_than` (dates: `after` and `before` alike)
 
-How wide the window of a bound is does not tell the verdict either: each statement gets a width W drawn from one distribution for both
-verdicts (a false statement's is |S - T|; a true statement's is, in this order, the width of the false statement it is paired with, or
-the distance of one of its own readers' values from T (edition 8 draws the false figure of a claim from the readers' figures, see
-`pick_slots3`), or the width of a false statement of the same kind and unit in the book, or a relative width |S - T| / T of a false
-statement of the same unit, scaled by T; widths are never pooled across units), and the bound is the coarsest round number in a window
-of that width. `State.last_sources` says which of the four gave the width of each true statement of the last case.
+So T and every typed reader are on one side of the bound and agree with the key on every statement; a reader whose value is not
+typed like the truth (`none`) is as wrong as in edition 8 (`holds` is False for it). The figure `S` edition 8 stated plays no part but
+the verdict.
 """
 import bisect
 import contextlib
@@ -79,7 +79,6 @@ class State:
     """The case the last `build` returned, which the next `choose` of that very case transforms."""
     pending = None
     active = False
-    last_sources = []          # the source that gave the width of each true statement of the last case (a test and sweep read it)
 
 
 # ---------- Values ----------
@@ -125,57 +124,45 @@ def typed(unit, value):
     return is_date(value) if unit == 'date' else is_number(value)
 
 
-# ---------- The relation and the window, as functions of numbers ----------
+# ---------- The window ----------
 
-def false_window(unit, truth, stated, others, meetings):
-    """(relation, candidates, avoid) of a false statement: the relation points to `stated`'s side of `truth`."""
-    up = stated > truth
+def window(unit, truth, values, meetings):
+    """The sides of a statement, as {side: [candidates]} (a list of meetings for dates, else (low, high) of integers): the radius, then
+    the window below and the window above, each only where it has room. `values` are the typed reader values."""
     if unit == 'date':
-        low, high = sorted((truth, stated))
-        between = [m for m in meetings if low < m < high and m not in others]
-        return ('after' if up else 'before'), between, None
-    low, high = sorted((truth, stated))
-    return ('more_than' if up else 'less_than'), (max(low + 1, 1), high - 1), others
+        at = bisect.bisect_left(meetings, truth)
+        radius = max([3] + [abs(bisect.bisect_left(meetings, v) - at) for v in values])
+        room = 3
+        below = [meetings[i] for i in range(max(at - radius - room, 0), max(at - radius, 0))]
+        above = [meetings[i] for i in range(at + radius + 1, min(at + radius + room + 1, len(meetings)))]
+        return {'below': below, 'above': above}
+    floor = 2 if unit == 'count' else 1000
+    radius = max([math.ceil(truth / 4), floor] + [math.ceil(abs(v - truth)) for v in values])
+    room = max(1, math.ceil(radius / 2))
+    low, high = truth - radius - room, truth - radius - 1
+    return {'below': (max(low, 1), high), 'above': (truth + radius + 1, truth + radius + room)}
 
 
-def width_of(unit, truth, other, meetings):
-    """How far `other` is from `truth`: in the integers, or in meetings."""
+def pick(rng, unit, spec):
+    """The bound of one side, or None when the side has no room."""
     if unit == 'date':
-        return abs(bisect.bisect_left(meetings, other) - bisect.bisect_left(meetings, truth))
-    return abs(other - truth)
+        return rng.choice(spec) if spec else None
+    return round_pick(rng, spec[0], spec[1], (), MONEY_GRAINS if unit == 'money' else COUNT_GRAINS)
 
 
-def true_bound(rng, unit, relation, values, width, meetings):
-    """The bound of a true statement for `relation`, or None when this relation has no room: beyond every value of `values` (typed),
-    in a window of width `width` (width - 1 integers or meetings next to the values, at least one)."""
-    room = max(width - 1, 1)
-    if unit == 'date':
-        if relation == 'after':
-            at = bisect.bisect_left(meetings, min(values))
-            options = [meetings[i] for i in range(max(at - room, 0), at)]
-        else:
-            at = bisect.bisect_right(meetings, max(values))
-            options = [meetings[i] for i in range(at, min(at + room, len(meetings)))]
-        return rng.choice(options) if options else None
-    if relation == 'more_than':
-        top = math.ceil(min(values)) - 1
-        return round_pick(rng, max(top - room + 1, 1), top, (), MONEY_GRAINS if unit == 'money' else COUNT_GRAINS)
-    bottom = math.floor(max(values)) + 1
-    return round_pick(rng, bottom, bottom + room - 1, (), MONEY_GRAINS if unit == 'money' else COUNT_GRAINS)
+RELATION = {('true', 'below'): ('more_than', 'after'), ('true', 'above'): ('less_than', 'before'),
+            ('false', 'below'): ('less_than', 'before'), ('false', 'above'): ('more_than', 'after')}
 
 
 # ---------- What a set of bounds must satisfy ----------
 
 def recount(reports):
-    """The problems of a set of bounds, as strings (none when it is valid). `reports` is {name: [row]}, a row a dict with
-    `verdict` (the key's), `verdict8` (edition 8's: whether the truth is the stated figure), `relation`, `bound`, `truth`,
-    `stated`, `readers` ({name: value}), `placement` and `id`. The tests, from the statements of the plan:
-    (a) every verdict under the bound is the verdict of edition 8; (b) a false statement keeps every reader that is lured in edition 8
-    (a reader whose value is the stated figure passes the bound); (c) no reader whose value is typed like the truth is lured on a true
-    statement, and a reader whose value is not typed like the truth (`none`) says refuted on a true statement exactly as it does in
-    edition 8 (it is not the truth); (d) the bound is no reader's value other than the truth, and is the truth only at placement
-    `at_truth`. (The plan's test (e), a quarter of the true statements for each direction, is dropped: it contradicts the relation
-    probability in a book whose false statements all point one way.)"""
+    """The problems of a set of bounds, as strings (none when it is valid). `reports` is {name: [row]}, a row a dict with `verdict`
+    (the key's), `verdict8` (edition 8's: whether the truth is the stated figure), `relation`, `bound`, `truth`, `stated`, `readers`
+    ({name: value}), `placement` (`below` or `above`) and `id`. The tests: (a) every verdict under the bound is the verdict of edition 8;
+    (b) every reader whose value is typed like the truth has the key's verdict on every statement (there is no verdict lure); (c) a reader
+    whose value is not typed like the truth (`none`) says refuted, as in edition 8, where it is not the stated figure either;
+    (d) the bound is not the truth, and lies on the side its placement says."""
     problems = []
     for name, rows in reports.items():
         for row in rows:
@@ -184,21 +171,16 @@ def recount(reports):
             if verdict != row['verdict'] or verdict != row['verdict8']:
                 problems.append(f'{name} {row["id"]}: (a) the bound gives {verdict}, edition 8 {row["verdict8"]}')
             for reader, value in row['readers'].items():
-                passes = bound_relation.holds(relation, value, bound)
-                if row['verdict'] == 'refuted' and value == row['stated'] and not isinstance(value, bool) and not passes:
-                    problems.append(f'{name} {row["id"]}: (b) the lured reader {reader} falls on the true side')
-                if row['verdict'] == 'supported' and not passes and (is_date(value) if relation in ('after', 'before')
-                                                                      else is_number(value)):
-                    problems.append(f'{name} {row["id"]}: (c) the reader {reader} is lured on a true statement')
-                if row['verdict'] == 'supported' and not (is_date(value) if relation in ('after', 'before') else is_number(value)) and (
-                        passes or value == row['stated']):
-                    problems.append(f'{name} {row["id"]}: (c) the reader {reader} has no value like the truth and does not say refuted')
-                if value != truth and value == bound and not isinstance(value, bool):
-                    problems.append(f'{name} {row["id"]}: (d) the bound is the value of the reader {reader}')
-            if bound == truth and row['placement'] != 'at_truth':
-                problems.append(f'{name} {row["id"]}: (d) the bound is the truth at placement {row["placement"]}')
-            if row['placement'] == 'at_truth' and bound != truth:
-                problems.append(f'{name} {row["id"]}: (d) at_truth, and the bound is not the truth')
+                says = 'supported' if bound_relation.holds(relation, value, bound) else 'refuted'
+                if is_date(value) if relation in ('after', 'before') else is_number(value):
+                    if says != row['verdict']:
+                        problems.append(f'{name} {row["id"]}: (b) the reader {reader} says {says} on a {row["verdict"]} statement')
+                else:
+                    in_edition_8 = 'supported' if value == row['stated'] else 'refuted'
+                    if says != 'refuted' or in_edition_8 != 'refuted':
+                        problems.append(f'{name} {row["id"]}: (c) the reader {reader} has no value like the truth and does not say refuted')
+            if bound == truth or row['placement'] not in ('below', 'above') or (row['placement'] == 'below') != (bound < truth):
+                problems.append(f'{name} {row["id"]}: (d) the bound {row["placement"]} the truth is on the wrong side or is the truth')
     return problems
 
 
@@ -250,9 +232,9 @@ def describe(case, item, meetings):
         raise generate.GenerationError(f'The bounds mode did not see how the statement was made: {item["text"]}')
     unit = unit_of(parts)
     truth, stated = settle(item['quantity'](case['base'])), item['stated']
-    if not typed(unit, truth) or (unit != 'date' and truth < 1) or (unit == 'date' and truth not in meetings):
+    if not typed(unit, truth) or (unit != 'date' and (isinstance(truth, float) or truth < 1)) or (unit == 'date' and truth not in meetings):
         raise generate.GenerationError(f'The truth of a statement is not a value a bound can be placed on: {truth!r} ({item["text"]})')
-    if not typed(unit, stated) or (unit == 'date' and stated not in meetings):
+    if not typed(unit, stated) or (unit != 'date' and isinstance(stated, float)) or (unit == 'date' and stated not in meetings):
         raise generate.GenerationError(f'The figure stated is not a value a bound can be placed on: {stated!r} ({item["text"]})')
     readers = {name: settle(item['quantity'](reader['base'])) for name, reader in sorted(case['readers'].items())}
     return {'parts': parts, 'unit': unit, 'truth': truth, 'stated': stated, 'readers': readers,
@@ -261,43 +243,11 @@ def describe(case, item, meetings):
 
 def place(case, pairs, rng, meetings, big_minutes):
     """One set of bounds, drawn from `rng`: {id(item): (new item, row)}. `pairs` is [(correct item, mixed item)] by position."""
-    info = {}
+    info, done = {}, {}
     for correct, mixed in pairs:
         for item in (correct, mixed):
             if id(item) not in info:
                 info[id(item)] = describe(case, item, meetings)
-    falses = [(item, info[id(item)]) for _, item in pairs if info[id(item)]['false']]
-    if not falses:
-        raise generate.GenerationError('The mixed report holds no false statement: there is nothing to place the bounds against')
-    k, k_more = len(falses), sum(d['stated'] > d['truth'] for _, d in falses)
-    p_more = (k_more + 1) / (k + 2)
-    widths = {id(item): width_of(d['unit'], d['truth'], d['stated'], meetings) for item, d in falses}
-    done = {}
-
-    def valid(d, value):
-        """A figure edition 8 may state as a flawed reader's: a whole number that is not the truth (at least 2 for a count), or a date."""
-        if value == d['truth']:
-            return False
-        if d['unit'] == 'date':
-            return True
-        return isinstance(value, int) and not isinstance(value, bool) and value >= (2 if d['unit'] == 'count' else 1)
-
-    def width_of_true(item):
-        """(width, source) of a true statement that has no false statement at its position, from the sources in the order of the plan."""
-        d = info[id(item)]
-        near = [width_of(d['unit'], d['truth'], v, meetings) for v in d['typed'].values() if valid(d, v)]
-        if near:
-            return rng.choice(near), 'readers'
-        near = [widths[id(f)] for f, e in falses if f['kind'] == item['kind'] and e['unit'] == d['unit']]
-        if near:
-            return rng.choice(near), 'kind_unit'
-        same = [(f, e) for f, e in falses if e['unit'] == d['unit']]
-        if not same:
-            raise generate.GenerationError(f'No false statement of the unit {d["unit"]} to take a width from for: {item["text"]}')
-        if d['unit'] == 'date':          # meetings, not a scale: the widths of the same unit as they are
-            return rng.choice([widths[id(f)] for f, _ in same]), 'unit_dates'
-        ratio = rng.choice([widths[id(f)] / e['truth'] for f, e in same])
-        return max(1, round(ratio * d['truth'])), 'relative'
 
     def make(item, relation, bound, placement, d):
         frame = frame_of(d['parts'], big_minutes)
@@ -311,45 +261,25 @@ def place(case, pairs, rng, meetings, big_minutes):
                              item['cites'], quantity=quantity, stated=None, error=item['error'])
         new.update({'query': item['query'], 'second_passage': item['second_passage'],
                     'bound': {'relation': relation, 'value': bound, 'placement': placement, 'against': d['stated']}})
+        verdict = 'refuted' if d['false'] else 'supported'
         return new, {'relation': relation, 'bound': bound, 'placement': placement, 'truth': d['truth'], 'stated': d['stated'],
-                     'readers': d['readers'], 'verdict': 'refuted' if d['false'] else 'supported', 'verdict8': 'refuted' if d['false'] else 'supported'}
+                     'readers': d['readers'], 'verdict': verdict, 'verdict8': verdict}
 
-    def one(item, width, source=None):
+    def one(item):
         d = info[id(item)]
-        if d['false']:
-            relation, window, others = false_window(d['unit'], d['truth'], d['stated'], set(
-                v for v in d['typed'].values() if v != d['truth']), meetings)
-            if d['unit'] == 'date':
-                bound = rng.choice(window) if window else None
-            else:
-                bound = round_pick(rng, window[0], window[1], others, MONEY_GRAINS if d['unit'] == 'money' else COUNT_GRAINS)
-            if bound is None:
-                bound, placement = d['truth'], 'at_truth'
-            else:
-                placement = 'between'
-            return make(item, relation, bound, placement, d)
-        values = [d['truth']] + list(d['typed'].values())
-        names = ('more_than', 'less_than') if d['unit'] != 'date' else ('after', 'before')
-        order = names if rng.random() < p_more else names[::-1]
-        for relation in order:
-            bound = true_bound(rng, d['unit'], relation, values, width, meetings)
-            if bound is not None:
-                made = make(item, relation, bound, 'outside', d)
-                made[1]['width_source'] = source
-                return made
-        raise Retry(f'no room for a bound on a true statement of {item["text"]}')
+        windows = window(d['unit'], d['truth'], list(d['typed'].values()), meetings)
+        sides = ['below', 'above'] if rng.random() < 0.5 else ['above', 'below']       # a draw for every statement, whatever its verdict
+        bounds = {side: pick(rng, d['unit'], windows[side]) for side in sides}
+        for side in sides:
+            if bounds[side] is not None:
+                relation = RELATION[('false' if d['false'] else 'true', side)][d['unit'] == 'date']
+                return make(item, relation, bounds[side], side, d)
+        raise Retry(f'no room for a bound on a statement of {item["text"]}')
 
-    for position, (correct, mixed) in enumerate(pairs):
+    for correct, mixed in pairs:
         for item in (correct, mixed):
-            if id(item) in done:
-                continue
-            if info[id(item)]['false']:
-                done[id(item)] = one(item, None)
-            elif mixed is not correct and item is correct:
-                done[id(item)] = one(item, widths[id(mixed)], 'paired')     # paired with the false statement of its position
-            else:
-                width, source = width_of_true(item)
-                done[id(item)] = one(item, width, source)
+            if id(item) not in done:
+                done[id(item)] = one(item)
     return done
 
 
@@ -371,8 +301,6 @@ def transform(case, correct, mixed, main_rng):
                    for name, items in (('correct', correct), ('mixed', mixed))}
         problems = recount(reports)
         if not problems:
-            State.last_sources = [row['width_source'] for row in (done[id(i)][1] for i in {id(i): i for i in correct + mixed}.values())
-                                  if row.get('width_source')]
             case['preamble'] = case['preamble'] + '\n\n' + BOUND_NOTE
             case['report_form'] = MODE
             return [done[id(item)][0] for item in correct], [done[id(item)][0] for item in mixed]
