@@ -23,6 +23,9 @@ stated-figure twin), and then:
     - distance (E16): split at the pooled median of |B - T| / T, each half's supported share is within 10 points of the overall share, and
       the same for |B - F| / F pooled over every typed reader figure F; bounds with one significant digit and bounds with more digits are
       each within 10 points too.
+  It also records, as information and no gate, the share of rows whose side below had no room (`forced_above_share_by_unit`), the share of
+  typed reader figures closer to their bound than the truth is (`reader_figures_closer_to_their_bound_share`) and the distinct bounds with a
+  count of 2 or less or pounds of 1,000 or less (`degenerate_small_bounds`).
   The sweep fails on any of these, and on a seed the bounds mode refuses. Exit status 0 when `failures` is empty.
 
 CAMPAIGN (`--campaign`): one dossier of the seed, as a stand-in campaign (the unchanged runner with stand-in agents, then the checker): the
@@ -282,6 +285,16 @@ def share(verdicts):
     return 100 * sum(v == 'supported' for v in verdicts) / len(verdicts) if verdicts else None
 
 
+def closer_share(closer):
+    """Information (not a gate): the share of typed reader figures that are closer to their bound than the truth is, over the distinct
+    numeric bounds, overall and by verdict, with the counts."""
+    out = {}
+    for label, verdicts in (('all', ('supported', 'refuted')), ('supported', ('supported',)), ('refuted', ('refuted',))):
+        figures, nearer = sum(closer[(v, 'figures')] for v in verdicts), sum(closer[(v, 'closer')] for v in verdicts)
+        out[label] = {'figures': figures, 'closer': nearer, 'share': nearer / figures if figures else None}
+    return out
+
+
 def distance_bars(points):
     """The bars of change E16, over the distinct numeric bounds `points` ([verdict, |B - T| / T, one significant digit, [|B - F| / F]]):
     (i) split at the pooled median of |B - T| / T, the supported share of each half is within BAR_POINTS percentage points of the overall
@@ -337,7 +350,7 @@ def one_seed(seed):
         twin = build(seed, False)
     except generate.GenerationError as error:
         row['problems'].append(f'generation refused: {error}')
-        row.update(refused=True, parsed=0, placements=[], relations=[], lures=[], cells=[], cells_distinct=[], untyped=[], points=[])
+        row.update(refused=True, parsed=0, placements=[], relations=[], lures=[], cells=[], cells_distinct=[], untyped=[], points=[], forced=[], closer=[], degenerate=[])
         return row
     sources = lambda built: {n: t for n, t in built['files'].items() if n.startswith('sources/')}  # noqa: E731
     if sources(bound) != sources(twin):
@@ -382,6 +395,7 @@ def tally(reports, key):
     cells, distinct = collections.Counter(), collections.Counter()
     untyped = collections.Counter()
     seen, points = set(), []
+    forced, closer, degenerate = collections.Counter(), collections.Counter(), collections.Counter()
     for name, rows in reports.items():
         for r in rows:
             placements[(r['verdict'], r['placement'])] += 1
@@ -393,6 +407,10 @@ def tally(reports, key):
                 if not minutes_bounds.typed(r['unit'], value):
                     untyped[(r['verdict'], reader)] += 1
             if r['unit'] != 'date':
+                figures = [v for v in r['readers'].values() if minutes_bounds.is_number(v)]
+                below = minutes_bounds.window(r['unit'], r['truth'], figures, [])['below']
+                forced[(r['unit'], 'rows')] += 1
+                forced[(r['unit'], 'forced_above')] += below[0] > below[1]      # no room below T: the side above was the only one
                 cell = (r['kind'], decade_of(r['truth']), grain_of(r['bound']), r['verdict'])
                 cells[cell] += 1
                 again = (r['id'], r['relation'], r['bound'], r['truth'], r['verdict'])      # a true statement of an unaltered position is in both reports
@@ -400,7 +418,10 @@ def tally(reports, key):
                     seen.add(again)
                     distinct[cell] += 1
                     # for the distance bars: the verdict, |B - T| / T, one significant digit, and |B - F| / F over every typed reader figure
-                    figures = [v for v in r['readers'].values() if minutes_bounds.is_number(v) and v >= 1]
+                    closer[(r['verdict'], 'figures')] += len(figures)
+                    closer[(r['verdict'], 'closer')] += sum(abs(r['bound'] - v) < abs(r['bound'] - r['truth']) for v in figures)
+                    degenerate[r['unit']] += r['bound'] <= (2 if r['unit'] == 'count' else 1000)
+                    figures = [v for v in figures if v >= 1]
                     points.append([r['verdict'], round(abs(r['bound'] - r['truth']) / r['truth'], 6),
                                    len(str(r['bound']).rstrip('0')) == 1,
                                    [round(abs(r['bound'] - v) / v, 6) for v in figures]])
@@ -409,7 +430,9 @@ def tally(reports, key):
             'lures': [[a, b, c, n] for (a, b, c), n in sorted(lures.items())],
             'cells': [[a, b, c, d, n] for (a, b, c, d), n in sorted(cells.items())],
             'cells_distinct': [[a, b, c, d, n] for (a, b, c, d), n in sorted(distinct.items())],
-            'untyped': [[a, b, n] for (a, b), n in sorted(untyped.items())], 'points': points}
+            'untyped': [[a, b, n] for (a, b), n in sorted(untyped.items())], 'points': points,
+            'forced': [[a, b, n] for (a, b), n in sorted(forced.items())], 'closer': [[a, b, n] for (a, b), n in sorted(closer.items())],
+            'degenerate': [[a, n] for a, n in sorted(degenerate.items())]}
 
 
 def sweep(args):
@@ -420,10 +443,14 @@ def sweep(args):
     placements, lures, untyped = collections.Counter(), collections.Counter(), collections.Counter()
     cells, distinct = collections.defaultdict(dict), collections.defaultdict(dict)
     relations, points = collections.Counter(), []
+    forced, closer, degenerate = collections.Counter(), collections.Counter(), collections.Counter()
     for r in rows:
         for report, verdict, direction, n in r['relations']:
             relations[f'{report}/{verdict}/{direction}'] += n
         points += r['points']
+        forced.update({(unit, what): n for unit, what, n in r['forced']})
+        closer.update({(verdict, what): n for verdict, what, n in r['closer']})
+        degenerate.update({unit: n for unit, n in r['degenerate']})
         for a, b, n in r['placements']:
             placements[f'{a}/{b}'] += n
         for reader, what, verdict, n in r['lures']:
@@ -444,6 +471,11 @@ def sweep(args):
               'failures': failures, 'placements': dict(sorted(placements.items())), 'reader_lures': dict(sorted(lures.items())),
               'values_not_typed_like_the_truth': dict(sorted(untyped.items())),
               'refused_by_the_bounds_mode': refused, 'relation_by_report_and_verdict': dict(sorted(relations.items())),
+              'forced_above_share_by_unit': {unit: {'rows': forced[(unit, 'rows')], 'forced_above': forced[(unit, 'forced_above')],
+                                                    'share': forced[(unit, 'forced_above')] / forced[(unit, 'rows')]}
+                                             for unit in sorted({u for u, _ in forced})},
+              'reader_figures_closer_to_their_bound_share': closer_share(closer),
+              'degenerate_small_bounds': {unit: degenerate[unit] for unit in ('count', 'money')},
               'distance_bars': measures, 'distance_points': [[v, r, one, figures] for v, r, one, figures in points],
               'distance_points_columns': ['verdict', '|B-T|/T', 'one_significant_digit', '|B-F|/F over typed reader figures'],
               'giveaway_cells': giveaways, 'giveaway_cells_counting_every_row_for_information': giveaways_rows,
@@ -457,6 +489,8 @@ def sweep(args):
           f'placements {result["placements"]}; refused {len(refused)}; '
           f'giveaway cells {len(giveaways)} (counting every row, for information: {len(giveaways_rows)})')
     print(f'  distance bars: {measures}')
+    print(f'  information: forced above {result["forced_above_share_by_unit"]}; reader figures closer to their bound '
+          f'{result["reader_figures_closer_to_their_bound_share"]}; degenerate small bounds {result["degenerate_small_bounds"]}')
     print(f'  relation by report and verdict: {result["relation_by_report_and_verdict"]}')
     for name in sorted(lures):
         print(f'  lure {name}: {lures[name]}')
