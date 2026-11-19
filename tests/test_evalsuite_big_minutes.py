@@ -37,7 +37,10 @@ Item 9 of the fifth-edition design (the unchanged files), a command and not a te
         evalsuite/prompts/task-shown-sums.md evalsuite/arms-shown-sums.json
 (exit status 0 when edition 6 was built, and the same against 5d1ca73d, the commit edition 6 is built on). It does not exit 0 now: on main
 `run_blind.py` already differs from both commits, and with edition 8 `generate_big.py` differs too, because it carries `quiet_returns` into the key's facts. What holds
-now is that `check_shown.py`, `generate.py` and the two data files are those of the commit, and `generate_big.py` is the commit's file plus exactly three lines (`EDITION8_KEY_LINES`), each once, and nothing else changed.
+now is that `generate.py` and the two data files are those of the commit, and `generate_big.py` is the commit's file plus exactly three lines
+(`EDITION8_KEY_LINES`), each once, and the lines the bounds mode adds (`BOUNDS_KEY_LINES`, `BOUNDS_MAIN_LINE`), and nothing else changed. `check_shown.py`
+is no longer the commit's file: the bounds mode adds to it (it scores a bound statement, `bound_relation.py`), and what has to hold of it is that every kept
+stage re-scores to the same bytes, which `tests/sweep_minutes_bounds.py` and the re-score of the kept stages show (they are commands, not tests of this tree).
 `test_the_six_files_are_those_of_commits_7e4beca9_and_5d1ca73d` runs both where those commits are in the repository's history (on main it
 fails on `run_blind.py`, which differs from both commits, before and after edition 8).
 
@@ -3984,7 +3987,8 @@ def write_fixtures(built, parent):
     return folder
 
 
-EDITION8_KEY_FILE = 'evalsuite/generate_big.py'      # the one of the six files that edition 8 changes: it adds `quiet_returns` to the key's facts
+EDITION8_KEY_FILE = 'evalsuite/generate_big.py'      # a file that edition 8 changes: it adds `quiet_returns` to the key's facts
+BOUNDS_CHECKER_FILE = 'evalsuite/check_shown.py'     # the file the bounds mode changes besides: the checker scores a bound statement (see the module's docstring)
 # The three lines it adds, each after the line it follows in the commit's file (that line occurs once there)
 EDITION8_KEY_LINES = (
     ("                   readers (the names of the flawed readers the dossier has), and `size` when the case carries one}",
@@ -3992,6 +3996,45 @@ EDITION8_KEY_LINES = (
     ("                    result['key']['facts']['size'] = plain(case['size'])",
      ["                if 'quiet_returns' in case:         # minutes edition 8: the returns told in quiet words (evaluator-only, like the rest)",
       "                    result['key']['facts']['quiet_returns'] = plain(case['quiet_returns'])"]))
+
+
+# The lines the bounds mode adds to `generate_big.py` on top of edition 8's: each after the line it follows (that line occurs once), and
+# the one line it replaces (`generate.main()` becomes a block that enters the mode first); everything else of the file is the commit's.
+BOUNDS_KEY_LINES = (
+    ("                   A case that carries `quiet_returns` (minutes edition 8: the ids of its returns told in quiet words) has them there too.",
+     ["                   A case that carries `report_form` (minutes edition 8 with BIG_MINUTES_REPORTS=bounds, see `minutes_bounds.py`) has it there",
+      "                   too, and each row of such a case carries `bound` ({relation, value, placement, against}) and no `derivation.stated`."]),
+    ("        agrees = 'supported' if true == item.get('stated') else 'refuted'",
+     ["        if item.get('bound') is not None:       # minutes bounds mode: the statement gives a bound, so its verdict is the bound's",
+      "            import bound_relation",
+      "            agrees = 'supported' if bound_relation.holds(item['bound']['relation'], true, item['bound']['value']) else 'refuted'"]),
+    ("        row['query'] = query",
+     ["        if item.get('bound') is not None:",
+      "            row['bound'] = plain(item['bound'])"]),
+    ("                    result['key']['facts']['quiet_returns'] = plain(case['quiet_returns'])",
+     ["                if 'report_form' in case:           # minutes bounds mode: every statement of the reports gives a bound",
+      "                    result['key']['facts']['report_form'] = plain(case['report_form'])"]))
+BOUNDS_MAIN_LINE = ("        generate.main()",
+                    ["        import minutes_bounds           # opt-in (BIG_MINUTES_REPORTS), refused before any folder is made when it cannot be honoured",
+                     "        try:",
+                     "            with minutes_bounds.bounds_if_asked():",
+                     "                generate.main()",
+                     "        except generate.GenerationError as error:",
+                     "            raise SystemExit(f'Cannot generate: {error}')"])
+
+
+def bounds_key_file(edition8):
+    """The text of `generate_big.py` of an edition 8 commit with the lines of the bounds mode added after their anchors and one line replaced."""
+    lines = edition8.split('\n')
+    for anchor, added in BOUNDS_KEY_LINES:
+        assert lines.count(anchor) == 1, anchor
+        at = lines.index(anchor) + 1
+        lines[at:at] = added
+    anchor, block = BOUNDS_MAIN_LINE
+    assert lines.count(anchor) == 1, anchor
+    at = lines.index(anchor)
+    lines[at:at + 1] = block
+    return '\n'.join(lines)
 
 
 def edition8_key_file(then):
@@ -5354,16 +5397,16 @@ class BigMinutesTest(unittest.TestCase):
                 continue
             # the one file edition 8 touches is the commit's file plus the three lines below, each once, in their places, and nothing else
             then = subprocess.run(['git', 'show', f'{commit}:{EDITION8_KEY_FILE}'], cwd=ROOT, capture_output=True, text=True).stdout
-            self.assertEqual((ROOT / EDITION8_KEY_FILE).read_text(encoding='utf-8'), edition8_key_file(then),
-                             f'{EDITION8_KEY_FILE} is not commit {commit}\'s file plus the three lines of edition 8')
+            self.assertEqual((ROOT / EDITION8_KEY_FILE).read_text(encoding='utf-8'), bounds_key_file(edition8_key_file(then)),
+                             f'{EDITION8_KEY_FILE} is not commit {commit}\'s file plus the three lines of edition 8 and the lines of the bounds mode')
             for name in files:        # the blob of each file as committed at the commit against the file in this tree
                 want = subprocess.run(['git', 'rev-parse', f'{commit}:{name}'], cwd=ROOT, capture_output=True, text=True)
                 have = subprocess.run(['git', 'hash-object', '--', name], cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual((want.returncode, have.returncode), (0, 0), name)
-                if name == EDITION8_KEY_FILE:
-                    continue      # `generate_big.py` carries `quiet_returns` into the key's facts (edition 8): checked line by line below
+                if name in (EDITION8_KEY_FILE, BOUNDS_CHECKER_FILE):
+                    continue      # `generate_big.py` is checked line by line above; `check_shown.py` is no longer the commit's file (the bounds mode, see the docstring)
                 self.assertEqual(have.stdout.strip(), want.stdout.strip(), f'{name} differs from commit {commit}')
-            done = subprocess.run(['git', 'diff', '--quiet', commit, '--'] + [n for n in files if n != EDITION8_KEY_FILE], cwd=ROOT,
+            done = subprocess.run(['git', 'diff', '--quiet', commit, '--'] + [n for n in files if n not in (EDITION8_KEY_FILE, BOUNDS_CHECKER_FILE)], cwd=ROOT,
                                   capture_output=True)
             self.assertEqual(done.returncode, 0, f'one of the six files differs from commit {commit}')
 

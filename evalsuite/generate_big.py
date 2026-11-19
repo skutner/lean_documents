@@ -19,6 +19,8 @@ gains, and nothing else changes (the fixtures are the same bytes):
                    the dossier), events, passages, names, sources ({file: sha256} of every source file written),
                    readers (the names of the flawed readers the dossier has), and `size` when the case carries one}
                    A case that carries `quiet_returns` (minutes edition 8: the ids of its returns told in quiet words) has them there too.
+                   A case that carries `report_form` (minutes edition 8 with BIG_MINUTES_REPORTS=bounds, see `minutes_bounds.py`) has it there
+                   too, and each row of such a case carries `bound` ({relation, value, placement, against}) and no `derivation.stated`.
 
 The family module must export `answer(query, events, reader=None)`, `value_form(query)`, `relevant(query, events)`,
 `depends(events)` (for every event, what it cannot be read without, by kind: name, amount, target) and `NONE_VALUE`, and its case must carry `events`, `passages` and `names` and every claim a `query`; a family that
@@ -92,11 +94,16 @@ def with_query(original):
         # The key must say what the checker will compute: refuse a family whose interpreter disagrees with it.
         true = module.answer(item['query'], case['events'])
         agrees = 'supported' if true == item.get('stated') else 'refuted'
+        if item.get('bound') is not None:       # minutes bounds mode: the statement gives a bound, so its verdict is the bound's
+            import bound_relation
+            agrees = 'supported' if bound_relation.holds(item['bound']['relation'], true, item['bound']['value']) else 'refuted'
         if agrees != row['semantic_state']:
             raise generate.GenerationError(
                 f'Family {family}: the interpreter gives {true!r} for {ident}, which makes it {agrees}, '
                 f'not {row["semantic_state"]}')
         row['query'] = query
+        if item.get('bound') is not None:
+            row['bound'] = plain(item['bound'])
         row['value_form'] = plain(module.value_form(item['query']))
         Facts.case = case
         return row
@@ -124,6 +131,8 @@ def with_facts(original):
                     result['key']['facts']['size'] = plain(case['size'])
                 if 'quiet_returns' in case:         # minutes edition 8: the returns told in quiet words (evaluator-only, like the rest)
                     result['key']['facts']['quiet_returns'] = plain(case['quiet_returns'])
+                if 'report_form' in case:           # minutes bounds mode: every statement of the reports gives a bound
+                    result['key']['facts']['report_form'] = plain(case['report_form'])
             return result
         finally:
             Facts.family, Facts.case = None, None
@@ -156,7 +165,12 @@ def facts_in_keys():
 def main():
     register()
     with facts_in_keys():
-        generate.main()
+        import minutes_bounds           # opt-in (BIG_MINUTES_REPORTS), refused before any folder is made when it cannot be honoured
+        try:
+            with minutes_bounds.bounds_if_asked():
+                generate.main()
+        except generate.GenerationError as error:
+            raise SystemExit(f'Cannot generate: {error}')
 
 
 if __name__ == '__main__':

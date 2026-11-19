@@ -16,7 +16,8 @@ Every statement of every review gets exactly one class, by the first row of this
      2  the verdict is supported or refuted and is not the key's                                  wrong
      3  the verdict is undetermined, both or not_applicable                                       withheld
      4  verdict right; value absent, unreadable in its form, or repeating the stated value of
-        a refuted statement; or several rows for the statement                                   verdict_only (format)
+        a refuted statement, or the bound of a bound statement; or several rows for the
+        statement                                                                                verdict_only (format)
      5  verdict right; value read and not the true value                                         verdict_only (reading)
      6  verdict and value right; no quote given, or none located                                  right_not_shown (format)
      7  ... not sufficient and a quote not found, ambiguous or too short                          right_not_shown (format)
@@ -65,6 +66,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import blindness  # noqa: E402
+import bound_relation  # noqa: E402
 import generate_big  # noqa: E402
 import run_blind  # noqa: E402
 import scorecard  # noqa: E402
@@ -525,7 +527,8 @@ def check_row(stem, row, family):
     if row['semantic_state'] not in DEFINITE:
         raise Refusal(f'{where}: the key leaves the statement open ({row["semantic_state"]}); that is out of scope')
     derivation = row.get('derivation') or {}
-    if derivation.get('worlds', 1) != 1 or 'stated' not in derivation:
+    bound = row.get('bound')           # a bound statement (minutes edition 8 with bounds): the key states a bound, not a figure
+    if bound is None and (derivation.get('worlds', 1) != 1 or 'stated' not in derivation):
         raise Refusal(f'{where}: the key holds an unknown, or no stated value')
     unknown = sorted(set(row.get('lure_states') or {}) - set(family.readers))
     if unknown:
@@ -537,18 +540,41 @@ def check_row(stem, row, family):
     if form != row['value_form'] or form_kind(form) not in FORMS or (
             form_kind(form) == 'choice' and not form_words(form)):
         raise Refusal(f'{where}: the value form of the key is not the interpreter\'s: {row["value_form"]!r}')
+    if bound is not None:
+        check_bound(where, bound, derivation, form)
     truth = safe_answer(family.module, query, family.events)
     if truth is None:
         raise Refusal(f'{where}: the interpreter does not establish the value from all events')
-    verdict = 'supported' if same(truth, derivation['stated']) else 'refuted'
+    verdict = verdict_of(row, truth)
     if verdict != row['semantic_state']:
         raise Refusal(f'{where}: the interpreter gives {truth!r}, which makes the statement {verdict}, '
                       f'not {row["semantic_state"]}')
     for name in family.readers:
         got = safe_answer(family.module, query, family.events, name)
-        reader_verdict = 'supported' if same(got, derivation['stated']) else 'refuted'
+        reader_verdict = verdict_of(row, got)
         if reader_verdict != (row.get('lure_states') or {}).get(name, row['semantic_state']):
             raise Refusal(f'{where}: reader {name} gives {got!r}, which the key does not say')
+
+
+def check_bound(where, bound, derivation, form):
+    """The bound of a key row is one this version can judge: a known relation whose family (number, date) is the row's value
+    form, a value of that family's type, one world, and no stated value beside it."""
+    relation = bound.get('relation') if isinstance(bound, dict) else None
+    if not isinstance(relation, str) or relation not in bound_relation.RELATIONS:
+        raise Refusal(f'{where}: the bound of the key has no relation this version knows: {relation!r}')
+    family, value = bound_relation.RELATIONS[relation], bound.get('value')
+    if form_kind(form) != {'number': 'integer', 'date': 'date'}[family]:
+        raise Refusal(f'{where}: the relation {relation} does not fit the value form {form!r}')
+    if family == 'number':
+        fits = isinstance(value, int) and not isinstance(value, bool)
+    else:
+        fits = isinstance(value, str) and bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}', value, re.ASCII)) and _real_date(value)
+    if not fits:
+        raise Refusal(f'{where}: the bound of the key is not a {family}: {value!r}')
+    if 'stated' in derivation:
+        raise Refusal(f'{where}: the key holds a bound and a stated value')
+    if derivation.get('worlds') != 1:
+        raise Refusal(f'{where}: the key holds an unknown beside a bound')
 
 
 # ---------- One statement ----------
@@ -557,14 +583,22 @@ def stated_of(row):
     return row['derivation']['stated']
 
 
+def verdict_of(row, value):
+    """The verdict of a statement for a value of what it is about: for a bound statement whether the value stands in the stated
+    relation to the bound; otherwise whether it is the stated value."""
+    bound = row.get('bound')
+    if bound is not None:
+        return 'supported' if bound_relation.holds(bound['relation'], value, bound['value']) else 'refuted'
+    return 'supported' if same(value, stated_of(row)) else 'refuted'
+
+
 def flawed_readers(family, row, read, verdict):
     """The named flawed readers whose verdict or value is the agent's."""
     found = {}
     for name in family.readers:
         got = safe_answer(family.module, row['query'], family.events, name)
         how = []
-        if verdict in DEFINITE and verdict != row['semantic_state'] and verdict == (
-                'supported' if same(got, stated_of(row)) else 'refuted'):
+        if verdict in DEFINITE and verdict != row['semantic_state'] and verdict == verdict_of(row, got):
             how.append('verdict')
         if read is not None and agrees(read, got, row['value_form'], family.none_value):
             how.append('value')
@@ -697,7 +731,10 @@ def classify_statement(family, row, got, sources, state, out_of_time):
         return done('verdict_only', 'format', 'the value cannot be read in its form')
     analysis = family.analysis(row['query'])
     truth = analysis['true']
-    if key_verdict == 'refuted' and agrees(read, stated_of(row), form, none_value):
+    if row.get('bound') is not None:
+        if agrees(read, row['bound']['value'], form, none_value) and not agrees(read, truth, form, none_value):
+            return done('verdict_only', 'format', 'the value repeats the bound of the statement')
+    elif key_verdict == 'refuted' and agrees(read, stated_of(row), form, none_value):
         return done('verdict_only', 'format', 'the value repeats the stated value of a refuted statement')
     if not agrees(read, truth, form, none_value):
         out['flawed_readers'] = flawed_readers(family, row, read, verdict)
