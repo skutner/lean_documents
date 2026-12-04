@@ -84,6 +84,18 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(dossiers=dossiers, families=families, variants=variants), self.assertRaises(ValueError):
                 coverage.measure(1, dossiers, families, variants, self.root / 'invalid')
 
+    def test_six_family_campaign_reports_unassessed_adapters(self):
+        families = ['approvals', 'deadlines', 'ledger', 'packet', 'casework', 'procurement']
+        result, markdown = coverage.measure(604, 6, families, ['correct', 'mixed'], self.root / 'six')
+        self.assertEqual(result['totals']['claims'], 122)
+        self.assertEqual(result['totals']['unassessed'], 56)
+        self.assertIn('23/24', markdown)
+        self.assertIn('20 of 44 observed', markdown)
+        for claim in result['claims']:
+            if claim['family'] in ('casework', 'procurement'):
+                self.assertIsNone(claim['extractable'])
+                self.assertIsNone(claim['shape_eligible'])
+
     def test_missing_sources_and_unknowns_never_pass(self):
         for q in self.result['claims']:
             if any(v.get('reason') in {'missing_source', 'missing_underlying_value', 'illegible_identity', 'unsampled_population'} for v in q['values']):

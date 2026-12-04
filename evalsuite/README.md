@@ -10,7 +10,7 @@ This folder holds the tools that decide whether an audit run counts as evidence 
 | Blind runner | `run_blind.py` | Runs each contestant on staged cases through ALA, with only the case mounted. |
 | Comparison | `compare.py` | Compares two contestants on the same claims. |
 
-None of these calls a model except `run_blind.py run`. No blind campaign has been run yet: the sections on the generator, the runner and the comparison describe tools that are tested with a stand-in agent, not results. What is still missing is listed under [Not built yet](#not-built-yet).
+None of these calls a model except `run_blind.py run`. The first live blind campaign is summarized under [What has been run](#what-has-been-run). The generator, runner and comparison tools also have stand-in tests. What is still missing is listed under [Not built yet](#not-built-yet).
 
 ## What the scorer adds
 
@@ -237,10 +237,10 @@ Checked once on 12 November 2026, outside the tests:
 
 Limits:
 
-- **Not hard for a careful, capable agent.** Every blind reader was told to read every document and to compute by script, and judged every claim as the key does. These families ask for completeness and care on a larger dossier and under a time limit. Whether a plain agent falls short of that, and whether the skill helps, is what a campaign has to show; none has been run on them.
+- **Not hard for a careful, capable agent.** Every blind reader was told to read every document and to compute by script, and judged every claim as the key does. These families ask for completeness and care on a larger dossier and under a time limit. The seed-604 pilot includes one dossier from each family. Its results are exploratory.
 - **Casework.** "Exactly N … received after the deadline" is wrong in about two of three appearances, because an open fact usually moves that count. A slip that leaves out the shift can state a deadline on a Saturday or a Sunday. The rarest slips are injected one to three times in 60 dossiers. A reader who checks each register against the extension register or a cover note may still tell the registers apart.
 - **Procurement.** "Exactly" on a count over the whole register is wrong in about three of five appearances in altered reports. A compliance claim is right about two times in three in altered reports, whichever way it is worded. Claims that compare two named departments or currencies leave 29 of 71 wordings one-sided under the plain normalisation of the wording test, which pins that set. In 34 of 60 dossiers the open facts change counts and amounts but no request's compliance.
-- **Procurement, two patterns the last review found and that are not fixed.** A count or an amount for one request that is worded "exactly" is never wrong in a correct report, which holds at most two such claims, and is wrong in most of its appearances in an altered report (716 of 837 counts and 377 of 498 amounts over 600 seeds), which holds up to five; a reader who knew this could name the altered report about four times in five. And some planted requests exist only around the limits of the policy in force, for example an amount in a foreign currency that is above a limit as written and at most the limit in euro; a guess from those names the policy in force 520 times in 600 and the other 27 times. The index is the only statement of which policy is in force, but not the only pointer for a reader who goes looking. Both need knowledge of how the cases are built. Fix them before a campaign whose scores are reported.
+- **Procurement, two patterns the last review found and that are not fixed.** A count or an amount for one request that is worded "exactly" is never wrong in a correct report, which holds at most two such claims, and is wrong in most of its appearances in an altered report (716 of 837 counts and 377 of 498 amounts over 600 seeds), which holds up to five; a reader who knew this could name the altered report about four times in five. And some planted requests exist only around the limits of the policy in force, for example an amount in a foreign currency that is above a limit as written and at most the limit in euro; a guess from those names the policy in force 520 times in 600 and the other 27 times. The index is the only statement of which policy is in force, but not the only pointer for a reader who goes looking. Both need knowledge of how the cases are built. These cues remained an exploratory caveat for the seed-604 pilot. Whether any reviewer used them was unmeasured.
 - **Rule sentences.** What is said above about the rule sentences of the four families holds here with more sentences: the second derivation reads them as the generator does. The blind readers are the check on that, and they read only some seeds.
 
 ### Families with a named flawed reader
@@ -441,7 +441,7 @@ The generator tests derive every computed key a second time from the rendered do
 
 ## Formalization fidelity
 
-Lean checks that a conclusion follows from the facts and rules an agent typed. Nothing in the three-arm campaign checks that those facts and rules say what the documents say: a wrong fact with a correct calculation is still reported as proved. This section describes the tools that measure that gap on generated cases, where the generator knows the right answer. They are built and tested without a model. No campaign has been run with them.
+Lean checks that a conclusion follows from the facts and rules an agent typed. Nothing in the three-arm campaign checks that those facts and rules say what the documents say: a wrong fact with a correct calculation is still reported as proved. This section describes the tools that measure that gap on generated cases, where the generator knows the right answer. The model-free tests exercise the grading machinery. The seed-604 campaign uses it to evaluate live submissions.
 
 ### What is measured
 
@@ -483,9 +483,9 @@ The runner stages the whole skill folder into every arm that uses the skill. The
 
 ### Scoring
 
-`fidelity_score.py` scores finished interface-arm reviews and launches no agent. It takes a runner by name (`--runner module:callable`) and refuses to run handed-in Lean unless that runner declares `sandboxed = True`; there is no option to run Lean directly. The sandboxed runner is not wired in yet (see [Not built yet](#not-built-yet)). The family modules run the generated reference programs and the authored fixtures with a direct Lean runner that is trusted for those files only.
+Pass `--lean /absolute/path/to/lean --prove` to `fidelity_score.py` to score archived interface submissions. The host runner uses a no-network macOS Seatbelt or Linux Bubblewrap sandbox. An alternative runner supplied with `--runner module:callable` must declare `sandboxed = True`. The classifier reports missing, inadmissible and unmeasurable candidates separately. Read those counts alongside fact accuracy, agreement on unseen rule inputs and agreement on graded claims. The optional proof tests equality over the supported finite input domain.
 
-Reviews that cannot be measured are counted separately and never enter a denominator. Missing registered claims score zero among the graded claims. The Wilson bounds it prints describe the bounded checks, not arbitrary documents.
+For the source-bound arm the host checks the original dossier inputs and report anchors, regenerates the registered claim shapes and replays the submitted proof in the sandbox. Each archived review records guard outcomes and demotions. Only a matching host proof can preserve a submitted `proved` or `refuted` status. The raw sheet remains in the archived agent workspace.
 
 ### Planted errors and model-based checks
 
@@ -505,7 +505,11 @@ On the four original families, that command gave 676 claims, of which 605 (89.5%
 
 ### What has been run
 
-Only model-free tests. The family tests that need Lean ran on the Linux host with Lean 4.24.0; on the Mac they skip. The source-bound and runner tests, including the staging tests above, run on both. No review has been run with a model, and no campaign has been run with `skill-lean-interface` or `skill-lean-source-bound`.
+The December 2026 pilot recorded 60 terminal reviews on six paired seed-604 dossiers using Codex, GPT-6.2 Sol at low effort and Lean 4.24.0 on macOS. The model-free macOS Seatbelt probe passed for 5/5 arms. Of 66 assessed claims, 60 fit a registered shape and 54 had every required source value extractable. Casework and procurement contributed 56 claims with unassessed extraction eligibility.
+
+All-scheduled verdict accuracy was `plain` 121/122, `skill-no-lean` 121/122, `skill-lean` 121/122, `skill-lean-source-bound` 121/122. The isolated source-bound checker reached a checked outcome in 9/12 reviews and accepted 24 proofs. The separate interface arm recorded graded 10, rejected_filter 2. Bounded rule proofs checked for 10/12 scheduled interface reviews. Six dossiers and one repeat make this a pilot. Run-to-run stability and real-document performance remain unmeasured.
+
+A targeted host replay accounted for 3/3 original checker TypeErrors. The corrected host accepted 4 proofs in that subset, with 0 original and 0 supplemental credited sheet proofs. The as-run archive remains the basis for the primary scores.
 
 ### What none of this establishes
 
@@ -513,18 +517,17 @@ Only model-free tests. The family tests that need Lean ran on the Linux host wit
 - Agreement on unseen inputs is bounded testing, not a proof that two rules are equal. The optional proof covers only the bounded input set.
 - A representation test such as a recorded marker shows what the table says, not that Lean read or authenticated a document.
 - Silence from a planted-error check means agreement on the tested worlds, not that the source text hides the error.
-- The profile's own `check` needs a reviewed no-network Bubblewrap prefix for formal execution, and the runner supplies none. A campaign with `skill-lean-source-bound` therefore cannot yet show executed profile checks, only the profile's generated documents.
+- The host's guard policy permits up to 64 mutant attempts per registered claim. Use the archived execution counts to determine how many actually ran.
 - Coverage by shape or by extraction is eligibility. It is not a count of claims audited, proved or faithful.
 
 ## Not built yet
 
-- **A campaign.** The generator, the runner and the comparison exist, but no review has been run with a model. Start with a few dossiers to learn how long each arm needs, then fix the time limit and the thresholds before the real campaign.
-- **A second check of reported proofs.** The runner should rerun Lean on what the `skill-lean` arm hands in, inside a sandbox, before a reported proof counts as one. In progress in a separate worktree (`lean-recheck`), not integrated here.
+- **A repeated six-family campaign.** The seed-604 pilot completed with one scheduled review per variant and arm. The scorecard’s repeat gate requires three.
+- **Independent proof credit for the ordinary `skill-lean` arm.** Source-bound replay and interface grading are available for their respective arms. The ordinary arm still records the proof status supplied on its answer sheet.
 - **Harder and more varied cases.** More families, `both` and `not_applicable` claims, and a set built from real public documents with human labels.
 - **More ways for a packet to be wrong about itself.** The same case staged several times with only the misleading wording growing stronger, where any change in the verdicts is the effect; a source that describes its own contents wrongly, such as a stated total that its rows do not give (`attested` covers a neighbouring case, a register note that describes another document wrongly); scans described as unreadable that are clean; any PDF, DOCX or scan variant of the ten families; a probe that measures the read and display limits of each coding-agent program, for `truncated`; and a campaign on any of the ten families.
 - **Fidelity mutants.** Lean models changed so that the theorem still checks but no longer matches the source. The mechanical gates cannot catch these; the measure is how often semantic review does. The planted cases are built (see [Formalization fidelity](#formalization-fidelity)); the model-based measurement of how often each check catches them is still to run.
 - **Readable-document bundles.** The scorer reads the legacy export layout. The current pilot profile has no answer keys and needs its own reader.
 - **Expected argument status** in the keys, so the argument audit can be scored.
 - **Legacy replay of the source-bound guards.** Running the profile's guards over the 21 retained legacy models, with per-model and per-guard counts and a review of false alarms. Only their inventory exists.
-- **The recheck sandbox in the scorer.** `fidelity_score.py` refuses handed-in Lean without a runner that declares `sandboxed = True`; the sandboxed runner from the recheck work is not yet plugged in.
 - **A real human-labelled set.** A few dozen claims from real public documents, labelled by a person, and a gate for Lean fixed before the run.

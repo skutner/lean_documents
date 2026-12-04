@@ -79,7 +79,7 @@ def regenerate(family, seed, index):
     if generate.GENERATOR_VERSION != 4:
         raise ValueError('Coverage dependency adapter requires reviewed generator version 4')
     captured = {}
-    builder = generate.FAMILIES[family]
+    builder = generate.family_builder(family)
     previous = sys.getprofile()
 
     def observe(frame, event, arg):
@@ -344,7 +344,7 @@ def plain(value):
 
 
 def measure(seed, dossiers, families, variants, out_root):
-    if dossiers < 1 or not families or len(set(families)) != len(families) or any(f not in generate.FAMILIES for f in families):
+    if dossiers < 1 or not families or len(set(families)) != len(families) or any(f not in generate.family_names() for f in families):
         raise ValueError('Require positive dossiers and distinct known families')
     if not variants or len(set(variants)) != len(variants) or any(v not in ('correct', 'mixed') for v in variants):
         raise ValueError('Require distinct correct/mixed variants')
@@ -354,17 +354,19 @@ def measure(seed, dossiers, families, variants, out_root):
     for index in range(1, dossiers + 1):
         family = families[(index - 1) % len(families)]
         case, data, reports = regenerate(family, seed, index)
-        extractor = Extraction(run / case['dossier'], data['sources'])
+        reviewed = family in generate.FAMILIES
+        extractor = Extraction(run / case['dossier'], data['sources']) if reviewed else None
         for variant in variants:
             for number, item in enumerate(reports[variant], 1):
-                mapping = KIND_SHAPES.get(item['kind'])
-                values = [extractor.read(n, item['cites']) for n in requirements(family, item, data)]
+                mapping = KIND_SHAPES.get(item['kind']) if reviewed else None
+                values = ([extractor.read(n, item['cites']) for n in requirements(family, item, data)]
+                          if reviewed else [])
                 claims.append({'dossier': case['dossier'], 'family': family, 'variant': variant,
                     'claim': f'C{number:02d}', 'kind': item['kind'], 'text': item['text'],
                     'shape': mapping[0] if mapping else 'unmapped',
                     'shape_reason': mapping[1] if mapping else 'No reviewed kind mapping',
-                    'shape_eligible': bool(mapping and mapping[0]),
-                    'extractable': bool(values) and all(v['ok'] for v in values), 'values': values,
+                    'shape_eligible': bool(mapping and mapping[0]) if reviewed else None,
+                    'extractable': (bool(values) and all(v['ok'] for v in values)) if reviewed else None, 'values': values,
                     **{k: NOT_MEASURED for k in ('rule_eligibility', 'execution', 'guard_acceptance')}})
     groups = defaultdict(list)
     for claim in claims:
@@ -384,7 +386,8 @@ def measure(seed, dossiers, families, variants, out_root):
         'failure_examples': {k: v[0] for k, v in sorted(failures.items())}}
     kinds = {q['kind'] for q in claims}
     result['observed_kinds'] = len(kinds)
-    result['shape_eligible_kinds'] = sum(bool(KIND_SHAPES.get(k, (None,))[0]) for k in kinds)
+    result['assessed_kinds'] = len({q['kind'] for q in claims if q['shape_eligible'] is not None})
+    result['shape_eligible_kinds'] = len({q['kind'] for q in claims if q['shape_eligible']})
     canonical = seed == 511 and dossiers == 40 and families == list(generate.FAMILIES) and set(variants) == {'correct', 'mixed'}
     result['spec_estimate'] = ('reproduced' if (len(claims), result['totals']['shape_eligible'], len(kinds), result['shape_eligible_kinds']) == (676, 605, 28, 26) else 'corrected') if canonical else 'not compared: different enumeration'
     markdown = render(result)
@@ -396,8 +399,9 @@ def measure(seed, dossiers, families, variants, out_root):
 
 
 def counts(claims):
-    return {'claims': len(claims), 'shape_eligible': sum(q['shape_eligible'] for q in claims),
-            'extractable': sum(q['extractable'] for q in claims),
+    return {'claims': len(claims), 'shape_eligible': sum(q['shape_eligible'] is True for q in claims),
+            'extractable': sum(q['extractable'] is True for q in claims),
+            'unassessed': sum(q['shape_eligible'] is None for q in claims),
             'unmapped': sum(q['shape'] == 'unmapped' for q in claims),
             **{k: NOT_MEASURED for k in ('rule_eligibility', 'execution', 'guard_acceptance')},
             'failures': dict(sorted(Counter(reason for q in claims for reason in
@@ -408,13 +412,15 @@ def render(result):
     def rate(n, d):
         return f'{n}/{d} ({100 * n / d:.1f}%)' if d else '0/0 (undefined)'
     lines = ['Measured: structural shape eligibility and cited-source scalar extraction agreement; not measured: rule eligibility, execution, guard acceptance.', '',
-        'All rates use every claim in the row as denominator, including excluded and unmapped kinds. Extraction is independent of shape eligibility and requires every specified source leaf. It does not establish rule fidelity, derived computations, report-operand binding or scope completeness. Unknown underlying values fail even for potentially provable bounds. Exact enums preserve evidence-state labels; prose is not converted into invented enums.', '',
-        f'SPEC estimate: **{result["spec_estimate"]}**; observed {result["shape_eligible_kinds"]}/{result["observed_kinds"]} shape-eligible kinds.', '',
+        'Rates include every claim from families with a reviewed extraction adapter, including excluded and unmapped kinds. Other families remain in the claim inventory with null eligibility and extraction. Extraction is independent of shape eligibility and requires every specified source leaf. It does not establish rule fidelity, derived computations, report-operand binding or scope completeness. Unknown underlying values fail even for potentially provable bounds. Exact enums preserve evidence-state labels; prose is not converted into invented enums.', '',
+        f'Shape-eligible kinds among assessed kinds: {result["shape_eligible_kinds"]}/{result["assessed_kinds"]}. '
+        f'Unassessed kinds: {result["observed_kinds"] - result["assessed_kinds"]} of {result["observed_kinds"]} observed. '
+        f'SPEC estimate: **{result["spec_estimate"]}**.', '',
         '| Family | Variant | Claim kind | Shape | Claims | Shape eligible | Extractable | Rule eligibility | Execution | Guard acceptance | Extraction failures (claims, overlapping) |',
         '|---|---|---|---|---:|---:|---:|---|---|---|---|']
     for row in [*result['rows'], dict(family='TOTAL', variant='all', kind='all', shape='—', **result['totals'])]:
         lines.append('| ' + ' | '.join([row['family'], row['variant'], row['kind'], row['shape'] or 'none', str(row['claims']),
-            rate(row['shape_eligible'], row['claims']), rate(row['extractable'], row['claims']),
+            rate(row['shape_eligible'], row['claims'] - row['unassessed']), rate(row['extractable'], row['claims'] - row['unassessed']),
             NOT_MEASURED, NOT_MEASURED, NOT_MEASURED,
             '; '.join(f'{k}: {v}' for k, v in row['failures'].items()) or 'none']) + ' |')
     lines += ['', 'Extraction failures count claims once per reason; a claim can have several reasons. Full per-value evidence and parser errors are in coverage.json.', '',

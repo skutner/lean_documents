@@ -168,6 +168,11 @@ class ProfileFixtures:
             'list': ('Every listed amount meets the minimum.', 'First 2; second 3; minimum 2.',
                 [('a', 'nat', '2'), ('b', 'nat', '3'), ('minimum', 'nat', '2')], None,
                 'all', {'xs': 'items', 'p': 'eligible'}, 'list(nat)'),
+            'filtered_count': ('The count of eligible amounts exceeds the floor. The reserve is below the cap.',
+                'First 2; second 3; minimum 2; floor 1; reserve 7; cap 8.',
+                [('a', 'nat', '2'), ('b', 'nat', '3'), ('minimum', 'nat', '2'),
+                 ('floor', 'nat', '1'), ('reserve', 'nat', '7'), ('cap', 'nat', '8')], None,
+                'compare', {'a': 'eligible_count', 'b': 'floor', 'cmp': '>'}, 'list(nat)'),
             'insensitive': ('The amount is at most 10.', 'Amount 2.', [('amount', 'nat', '2')],
                 ('limit', 'nat', '10'), 'compare', {'a': 'amount', 'b': 'limit', 'cmp': '≤'}, None),
             'refuted': ('The amount is 3.', 'Amount 2.', [('amount', 'nat', '2')],
@@ -199,12 +204,23 @@ class ProfileFixtures:
         if list_type:
             with (self.root / 'source-bound/facts.md').open('a') as stream:
                 stream.write(f'\n## Derived items\nType: {list_type}\nOperation: list\nInputs: a, b\n')
-        if family == 'list':
+        if family in {'list', 'filtered_count'}:
             self.register_rule(source_text)
+        if family == 'filtered_count':
+            with (self.root / 'source-bound/registrations.md').open('a') as stream:
+                stream.write('\n## Scope listed_amounts\nSource: input/sources/1/source.md\n'
+                    'Anchor: S1\nQuote-start: 0\nQuote:\n```\n' + source_text + '\n```\n'
+                    'Rationale: Consider the two amounts named in the quoted register.\n')
+            with (self.root / 'source-bound/facts.md').open('a') as stream:
+                stream.write('\n## Derived filtered\nType: list(nat)\nOperation: filter\n'
+                    'Inputs: items\nRule: eligible\nScope: listed_amounts\n'
+                    '\n## Derived eligible_count\nType: nat\nOperation: count\nInputs: filtered\n')
         self.claim(shape, slots, relation=relation, rules='eligible' if family == 'list' else '')
-        if second:
+        if family == 'filtered_count':
+            self.claim('compare', {'a': 'reserve', 'b': 'cap', 'cmp': '<'}, ident='C2', append=True)
+        elif second:
             self.claim('compare', {'a': 'a', 'b': 'b', 'cmp': '>'}, ident='C2', append=True)
-        self.ids = ['C1', 'C2'] if second else ['C1']
+        self.ids = ['C1', 'C2'] if second or family == 'filtered_count' else ['C1']
         (self.root / 'claims.md').write_text('# Claims\n\n' + md.table(
             ['Claim ID', 'Report anchor', 'Disposition', 'Reason'],
             [(ident, 'R1', 'audited', 'Synthetic fixture atomic comparison.') for ident in self.ids]))
@@ -404,6 +420,25 @@ class ProfileLeanIntegrationTests(ProfileFixtures, unittest.TestCase):
 
     def test_list_predicate_complete_workspace(self):
         self.full('list')
+
+    def test_symbolic_filter_blocks_only_the_dependent_claim(self):
+        self.workspace('filtered_count')
+        proofs, results = sb.run(self.root, self.check_args())
+        guards = {r.claim.id: result for r, result in results}
+        filtered = guards['C1']
+        self.assertTrue(filtered.baseline_checked)
+        self.assertEqual(filtered.decision.status, contract.FormalStatus.BLOCKED)
+        self.assertIn(contract.GuardFlag.INCOMPLETE, filtered.flags)
+        self.assertIsNone(filtered.proof_reference)
+        leaf = next(leaf for leaf in filtered.leaves if leaf.leaf_ids == ('filtered',))
+        self.assertTrue(leaf.untestable)
+        self.assertEqual((leaf.scheduled, leaf.attempted), (0, 0))
+        self.assertGreater(sum(leaf.confirmed for leaf in filtered.leaves), 0)
+        independent = guards['C2']
+        self.assertTrue(independent.baseline_checked)
+        self.assertEqual(independent.decision.status, contract.FormalStatus.PROVED)
+        self.assertEqual([proof['claim_id'] for proof in proofs], ['C2'])
+        self.assertTrue(Path(independent.proof_reference).is_file())
 
     def test_rule_change_after_verification_invalidates_render_and_inspect(self):
         self.full('list')

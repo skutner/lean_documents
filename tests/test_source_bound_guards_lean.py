@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'skills/evidence-to-proof-review/scripts'))
 import source_bound_contract as c
+from source_bound_facts import SymbolicValue
 import source_bound_proofs as p
 
 from lean_location import lean_path
@@ -201,6 +202,10 @@ def inapplicable_render(claim, facts, rules, relation):
 
 
 class MutationAndDependencyTests(unittest.TestCase):
+    def test_symbolic_list_has_no_structural_alternatives(self):
+        list_type = c.ListType(c.ScalarType('nat'))
+        self.assertEqual(p.mutations(list_type, SymbolicValue('filtered')), ())
+
     def test_deterministic_alternatives_and_boundaries(self):
         cases = [(c.ScalarType('nat'), 0, (1,)), (c.ScalarType('nat'), 2, (0, 3)),
                  (c.ScalarType('money', 'EUR'), 0, (-1, 1)),

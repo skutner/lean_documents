@@ -309,16 +309,17 @@ def claim_anchors(ledger):
     return anchors
 
 
-def read_plain(root, relative, limit):
+def read_plain(root, relative, limit, *, single_link=False):
     """Bytes of `root/relative`, or None unless it is a regular file of at most `limit` bytes that is reached
     through real folders only. An agent can leave links, devices or huge files in any folder it could write.
     Every step is opened without following links and the opened file itself is checked, so nothing outside
     `root` is ever read, whatever the agent left and even if something were still changing the folder."""
-    parts = Path(relative).parts
-    if not parts or any(part in ('', '.', '..') for part in parts):
+    path = Path(relative)
+    parts = path.parts
+    if path.is_absolute() or not parts or any(part in ('', '.', '..') for part in parts):
         return None
     try:
-        handle = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+        handle = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return None
     try:
@@ -328,7 +329,7 @@ def read_plain(root, relative, limit):
             os.close(handle)
             handle = step
         info = os.fstat(handle)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit or (single_link and info.st_nlink != 1):
             return None
         with os.fdopen(os.dup(handle), 'rb') as stream:
             data = stream.read(limit + 1)
@@ -362,7 +363,7 @@ def unlink_inside(root, relative):
         os.close(handle)
 
 
-def reclaim(root):
+def reclaim(root, *, single_link=False):
     """Give this user back access to every folder and file under `root`. An agent can take permissions away
     from what it wrote, and the runner could then neither read nor move nor remove it. Links are not followed."""
     pending = [str(root)]
@@ -378,18 +379,19 @@ def reclaim(root):
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(entry.path)
                     elif entry.is_file(follow_symlinks=False):
-                        mode = stat.S_IMODE(entry.stat(follow_symlinks=False).st_mode)
-                        if mode & 0o600 != 0o600:
-                            os.chmod(entry.path, mode | 0o600)
+                        entry_info = entry.stat(follow_symlinks=False)
+                        mode = stat.S_IMODE(entry_info.st_mode)
+                        if mode & 0o600 != 0o600 and (not single_link or entry_info.st_nlink == 1):
+                            os.chmod(entry.path, mode | 0o600, follow_symlinks=False)
         except OSError:
             continue
 
 
-def read_sheet(folder):
+def read_sheet(folder, *, single_link=False):
     """Read the answer sheet an agent left. Rows that cannot be used are dropped and counted."""
     if not os.path.lexists(Path(folder) / SHEET):
         return {'status': 'missing', 'rows': [], 'dropped': 0}
-    data = read_plain(folder, SHEET, SHEET_LIMIT)
+    data = read_plain(folder, SHEET, SHEET_LIMIT, single_link=single_link)
     try:
         data = json.loads(data.decode('utf-8-sig')) if data is not None else None
     except (ValueError, RecursionError):
@@ -433,17 +435,22 @@ def findings_from(rows, anchors, lean):
     return findings, stripped
 
 
-def build_bundle(bundle, report, sources, sheet, lean):
+def build_bundle(bundle, report, sources, sheet, lean, *, source_bound=None):
     """Write what scorecard.py reads, from the original report and sources, never from the agent's copies.
     A review without a valid sheet gets no findings file, which the scorer lists as a missing run."""
     ledger = paragraphs(Path(report).read_text(encoding='utf-8'))
+    anchors = claim_anchors(ledger)
     write_json(bundle / 'input/report-ledger.json', ledger)
     shutil.copytree(sources, bundle / 'input/sources')
-    if sheet['status'] != 'valid':
-        return {'findings': 0, 'formal_claims_stripped': 0, 'claims_in_report': len(claim_anchors(ledger))}
-    findings, stripped = findings_from(sheet['rows'], claim_anchors(ledger), lean)
-    write_json(bundle / 'findings.json', findings)
-    return {'findings': len(findings), 'formal_claims_stripped': stripped, 'claims_in_report': len(claim_anchors(ledger))}
+    valid = sheet['status'] == 'valid'
+    findings, stripped = findings_from(sheet['rows'] if valid else [], anchors, lean)
+    if source_bound is not None:
+        demoted = gate_source_bound_findings(findings, anchors, source_bound)
+        stripped += demoted
+        write_json(bundle / 'source-bound-verification.json', source_bound)
+    if valid:
+        write_json(bundle / 'findings.json', findings)
+    return {'findings': len(findings), 'formal_claims_stripped': stripped, 'claims_in_report': len(anchors)}
 
 
 # ---------- ALA ----------
@@ -1052,41 +1059,48 @@ def _real_lean_available(lean_info):
                 and lean_info['version'].startswith('Lean (version 4.24.0'))
 
 
-def _find_source_bound_workspace(agent_root):
+def _find_source_bound_workspaces(agent_root):
     work = Path(agent_root) / 'work'
     try:
         info = os.lstat(work)
     except OSError:
-        return None
+        return []
     if not stat.S_ISDIR(info.st_mode):
-        return None
+        return []
     candidates = []
-    for folder, dirs, files in os.walk(work, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d))
-                         and d not in {'__pycache__', '.git', '.lake', 'source-bound-checks'})
+    for folder, dirs, files, _ in os.fwalk(work, onerror=_raise_walk_error, follow_symlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in {'__pycache__', '.git', '.lake', 'source-bound-checks'})
         if 'audit-policy.md' in files:
-            rel = Path(folder).relative_to(agent_root).as_posix() + '/audit-policy.md'
-            raw = read_plain(agent_root, rel, SHEET_LIMIT)
-            if raw and b'Formalization profile: source-bound-v1' in raw:
-                candidates.append(Path(folder).relative_to(agent_root))
-    return sorted(candidates)[0] if len(candidates) == 1 else None
+            relative = Path(folder).relative_to(agent_root)
+            raw = read_plain(agent_root, relative / 'audit-policy.md', SHEET_LIMIT, single_link=True)
+            if raw is None:
+                raise RunError(f'Unsafe or unreadable audit policy in {relative}')
+            if re.search(rb'(?m)^- Formalization profile: +`?source-bound-v1`?[ \t\r]*$', raw):
+                candidates.append(relative)
+    return candidates
+
+
+def _raise_walk_error(exc):
+    raise exc
 
 
 def _copy_regular_tree(agent_root, rel_workspace, destination):
     src_base = Path(agent_root) / rel_workspace
     total = 0
-    for folder, dirs, files in os.walk(src_base, followlinks=False):
+    for folder, dirs, files, handle in os.fwalk(src_base, onerror=_raise_walk_error, follow_symlinks=False):
         rel_folder = Path(folder).relative_to(src_base)
         if rel_folder.parts[:2] == ('tmp', 'source-bound-checks'):
             dirs[:] = []
             continue
-        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d))
-                         and d not in {'__pycache__', '.git', '.lake'})
+        dirs[:] = sorted(d for d in dirs if d not in {'__pycache__', '.git', '.lake'})
+        for name in dirs:
+            if not stat.S_ISDIR(os.stat(name, dir_fd=handle, follow_symlinks=False).st_mode):
+                raise RunError(f'Unsafe directory in source-bound workspace: {rel_workspace / rel_folder / name}')
         for name in sorted(files):
-            if name.endswith(('.pyc', '.olean', '.ilean', '.so', '.o', '.a')):
+            if rel_folder.parts[:1] != ('input',) and name.endswith(('.pyc', '.olean', '.ilean', '.so', '.o', '.a')):
                 continue
             rel_agent = (rel_workspace / rel_folder / name).as_posix()
-            data = read_plain(agent_root, rel_agent, CASE_FILE_LIMIT)
+            data = read_plain(agent_root, rel_agent, CASE_FILE_LIMIT, single_link=True)
             if data is None:
                 raise RunError(f'Unsafe or unreadable file in source-bound workspace: {rel_agent}')
             total += len(data)
@@ -1097,52 +1111,144 @@ def _copy_regular_tree(agent_root, rel_workspace, destination):
             out.write_bytes(data)
 
 
-def verify_source_bound_submission(bundle, lean_path, built):
-    """Run host-sandboxed source-bound checks (Seatbelt on macOS, Bubblewrap on Linux) on a submitted workspace."""
+def _match_source_bound_inputs(workspace, case_files):
+    """Bind the Markdown workspace to the evaluator's staged path-and-digest inventory."""
+    submitted = {p.relative_to(workspace).as_posix(): sha_bytes(p.read_bytes())
+                 for p in (workspace / 'input').rglob('*') if p.is_file()}
+    submitted.pop('input/source-bound-bindings.md', None)
+    brief = submitted.pop('input/brief.md', None)
+    if brief is not None and brief != case_files.get('case/brief.md'):
+        raise RunError('Prepared input/brief.md differs from the supplied brief')
+    if submitted.get('input/report.md') != case_files['case/report.md']:
+        raise RunError('Prepared input/report.md differs from the supplied report')
+    sources = {path.removeprefix('case/sources/'): digest for path, digest in case_files.items()
+               if path.startswith('case/sources/')}
+    copies = {path.removeprefix('input/sources/'): digest for path, digest in submitted.items()
+              if path.startswith('input/sources/')}
+    if len(copies) != len(submitted) - 1:
+        raise RunError('Unexpected prepared input outside the supplied report and sources')
+    if copies == sources:
+        return set(submitted)
+    # prepare adds the source argument number before each argument's preserved file paths.
+    numbered = {}
+    for path, digest in copies.items():
+        group, _, name = path.partition('/')
+        if not re.fullmatch(r'[1-9][0-9]*', group) or not name or name in numbered:
+            break
+        numbered[name] = digest
+    else:
+        if numbered == sources:
+            return set(submitted)
+    raise RunError('Prepared source paths or bytes differ from the supplied case')
+
+
+def _source_bound_claim_checks(workspace, proof_results, guard_results):
+    history = workspace / 'tmp/source-bound-checks'
+    proofs = {proof['claim_id']: proof for proof in proof_results}
+    checks = {}
+    for rendered, guard in guard_results:
+        claim = rendered.claim
+        proof = proofs.get(claim.id, {})
+        relation, status = str(rendered.relation), str(guard.decision.status)
+        reference_kind = guard.decision.reference_kind
+        reference = Path(guard.proof_reference) if guard.proof_reference else None
+        logs = [Path(log).relative_to(history) for log in guard.logs]
+        baseline_log = next((log for log in logs if log.name == 'baseline.log.md'), None)
+        proof_matches = bool(reference and baseline_log and guard.baseline_checked and rendered.target
+                             and reference.relative_to(workspace).as_posix() == proof.get('check_file')
+                             and (history / baseline_log).relative_to(workspace).as_posix() == proof.get('log')
+                             and proof.get('target') == rendered.target
+                             and proof.get('relation') == ('auxiliary' if reference_kind == 'auxiliary' else relation))
+        checks[claim.id] = {
+            'report_anchor': claim.report_anchor, 'shape': claim.shape, 'shape_version': claim.version,
+            'relation': relation, 'template_rendered': rendered.target is not None,
+            'status': status, 'reason': rendered.not_formalized_reason or guard.decision.reason,
+            'flags': sorted(str(flag) for flag in guard.flags),
+            'baseline_checked': guard.baseline_checked, 'reference_kind': reference_kind,
+            'proof_reference': ('source-bound-verification/checks/' + reference.relative_to(history).as_posix()
+                                if proof_matches else None),
+            'baseline_log': ('source-bound-verification/checks/' + baseline_log.as_posix()
+                             if baseline_log else None),
+            'mutants_scheduled': sum(leaf.scheduled for leaf in guard.leaves),
+            'mutants_attempted': sum(leaf.attempted for leaf in guard.leaves),
+            'mutants_lean_runs': sum(p.name.startswith('mutant-') and p.name.endswith('.log.md') for p in logs),
+            'mutants_confirmed': sum(leaf.confirmed for leaf in guard.leaves),
+            'mutants_inconclusive': sum(leaf.inconclusive for leaf in guard.leaves),
+        }
+    return checks
+
+
+def verify_source_bound_submission(bundle, lean_info, case_files, changed, *, evidence_bundle=None):
+    """Replay the workspace from bundle/agent and optionally retain evidence in a separate bundle."""
     agent_root = Path(bundle) / 'agent'
-    rel_ws = _find_source_bound_workspace(agent_root)
-    if rel_ws is None:
-        return None
-    (REPO / 'tmp').mkdir(parents=True, exist_ok=True)
-    record = {'status': 'error', 'workspace': rel_ws.as_posix(), 'claims': {}, 'detail': None}
-    with tempfile.TemporaryDirectory(prefix='sb-verify-', dir=REPO / 'tmp') as temp_dir:
-        isolated = Path(temp_dir).resolve() / 'workspace'
-        isolated.mkdir()
-        try:
+    record = {'status': 'error', 'workspace': None, 'claims': {}, 'claim_checks': {}, 'detail': None}
+    try:
+        workspaces = _find_source_bound_workspaces(agent_root)
+        if len(workspaces) != 1:
+            record.update(status='ambiguous_workspace' if workspaces else 'missing_workspace',
+                          detail=f'Expected exactly one source-bound workspace, found {len(workspaces)}')
+            return record
+        rel_ws = workspaces[0]
+        record['workspace'] = rel_ws.as_posix()
+        if changed:
+            record.update(status='input_mismatch', detail='Supplied case files changed: ' + ', '.join(changed))
+            return record
+        if not _real_lean_available(lean_info) or not probe_platform_ready():
+            record.update(status='checker_unavailable', detail='Pinned Lean 4.24.0 and a host sandbox are required')
+            return record
+
+        (REPO / 'tmp').mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='sb-verify-', dir=REPO / 'tmp') as temp_dir:
+            isolated = Path(temp_dir).resolve() / 'workspace'
+            isolated.mkdir()
             _copy_regular_tree(agent_root, rel_ws, isolated)
+            try:
+                expected = _match_source_bound_inputs(isolated, case_files)
+            except RunError as exc:
+                record.update(status='input_mismatch', detail=str(exc))
+                return record
             sb_audit = _skill_scripts_module('source_bound_audit')
+            if sb_audit.require_profile(isolated)['Lean version'] != '4.24.0':
+                raise RunError('Prepared source-bound policy must use Lean 4.24.0')
+            if {b.path for b in sb_audit.bindings(isolated)} != expected:
+                raise RunError('Source bindings differ from the supplied report and source inventory')
             sb_audit.regenerate(isolated)
             proof_results, guard_results = sb_audit.run(
-                isolated, SimpleNamespace(lean=lean_path, command_prefix='auto'))
-            claims = {rendered.claim.id: str(guard.decision.status) for rendered, guard in guard_results}
-            record.update(status='checked', claims=claims, accepted_proofs=len(proof_results))
-            retained = Path(bundle) / 'source-bound-verification'
-            retained.mkdir(parents=True, exist_ok=True)
-            if (isolated / 'source-bound/results.md').is_file():
-                shutil.copy2(isolated / 'source-bound/results.md', retained / 'results.md')
-            checks_dir = isolated / 'tmp/source-bound-checks'
-            if checks_dir.is_dir():
-                shutil.copytree(checks_dir, retained / 'checks', dirs_exist_ok=True)
-        except Exception as exc:
-            record.update(status='error', detail=f'{type(exc).__name__}: {exc}')
-    write_json(Path(bundle) / 'source-bound-verification.json', record)
-    findings_path = Path(bundle) / 'findings.json'
-    if findings_path.is_file():
-        findings = read_json(findings_path)
-        demoted = 0
-        verified_claims = record.get('claims') or {}
-        for row in findings:
-            if row.get('formal_status') in FORMAL_CLAIMS:
-                expected = verified_claims.get(row['claim_id'])
-                if record['status'] != 'checked' or expected != row['formal_status']:
-                    row['formal_status'] = 'blocked'
-                    demoted += 1
-        if demoted:
-            write_json(findings_path, findings)
-            built['formal_claims_stripped'] = built.get('formal_claims_stripped', 0) + demoted
-        record['formal_claims_demoted'] = demoted
-        write_json(Path(bundle) / 'source-bound-verification.json', record)
+                isolated, SimpleNamespace(lean=lean_info['path'], command_prefix='auto'))
+            checks = _source_bound_claim_checks(isolated, proof_results, guard_results)
+            retained = Path(bundle if evidence_bundle is None else evidence_bundle) / 'source-bound-verification'
+            retained.mkdir()
+            shutil.copy2(isolated / 'source-bound/results.md', retained / 'results.md')
+            shutil.copytree(isolated / 'tmp/source-bound-checks', retained / 'checks')
+            record.update(status='checked', claims={claim: check['status'] for claim, check in checks.items()},
+                          claim_checks=checks, mutant_budget=sb_audit.c.GuardBudget().mutants)
+    except Exception as exc:
+        record.update(status='error', detail=f'{type(exc).__name__}: {exc}')
     return record
+
+
+def gate_source_bound_findings(findings, anchors, record):
+    """Only matching claim-scoped kernel results can preserve a sheet's formal status."""
+    accepted = {}
+    for ident, check in record['claim_checks'].items():
+        status = check['status']
+        expected = {'supports': 'proved', 'refutes': 'refuted'}.get(check['relation'])
+        check['matches_report_anchor'] = anchors.get(ident) == check['report_anchor']
+        if (record['status'] != 'checked' or not check['matches_report_anchor']
+                or not check['baseline_checked'] or not check['proof_reference']):
+            continue
+        if ((check['reference_kind'] == 'proof' and status == expected)
+                or (check['reference_kind'] == 'auxiliary' and status == 'auxiliary')):
+            accepted[ident] = status
+    demotions = []
+    for row in findings:
+        ident, status = row['claim_id'], row['formal_status']
+        if status in FORMAL_CLAIMS and accepted.get(ident) != status:
+            row['formal_status'] = 'blocked'
+            demotions.append({'claim_id': ident, 'submitted_status': status})
+    record.update(accepted_proofs=sum(status in {'proved', 'refuted'} for status in accepted.values()),
+                  formal_claims_demoted=len(demotions), demotions=demotions)
+    return len(demotions)
 
 
 def _inspect_interface_candidate(audit_mod, path, family):
@@ -1229,27 +1335,29 @@ def archive_review(context, unit, record, result, home=None, listed=None):
     bundle.mkdir(parents=True)
     login_changed = close_home(home, listed, bundle / 'agent-home') if home else []
     run = Path(record['arena_run'])
+    source_bound_arm = arm.get('source_bound', False)
     if run.is_dir() and not run.is_symlink():
-        reclaim(run)
+        reclaim(run, single_link=source_bound_arm)
         shutil.move(str(run), str(bundle / 'agent'))
     scored = result['ended'] in ('exit_0', 'timeout', 'exit_nonzero')
-    sheet = read_sheet(bundle / 'agent') if scored else {'status': 'not_read', 'rows': [], 'dropped': 0}
-    built = build_bundle(bundle, dossier['variants'][unit['variant']], dossier['sources'], sheet, arm['lean'])
-    formal_extra = {}
-    if scored and _real_lean_available(context.get('lean')):
-        if arm.get('source_bound'):
-            sb_check = verify_source_bound_submission(bundle, context['lean']['path'], built)
-            if sb_check is not None:
-                formal_extra['source_bound_verification'] = sb_check
-        if arm.get('fidelity_interface'):
-            iface_check = verify_interface_submission(bundle, arm, unit['dossier'], context['lean']['path'])
-            if iface_check is not None:
-                formal_extra['interface_verification'] = iface_check
+    sheet = (read_sheet(bundle / 'agent', single_link=source_bound_arm)
+             if scored else {'status': 'not_read', 'rows': [], 'dropped': 0})
     changed = []
     for relative, digest in sorted(record['case_files'].items()):
-        data = read_plain(bundle / 'agent', relative, CASE_FILE_LIMIT)
+        data = read_plain(bundle / 'agent', relative, CASE_FILE_LIMIT, single_link=source_bound_arm)
         if data is None or sha_bytes(data) != digest:
             changed.append(relative)
+    formal_extra = {}
+    source_bound = None
+    if scored and source_bound_arm:
+        source_bound = verify_source_bound_submission(bundle, context.get('lean'), record['case_files'], changed)
+        formal_extra['source_bound_verification'] = source_bound
+    built = build_bundle(bundle, dossier['variants'][unit['variant']], dossier['sources'], sheet, arm['lean'],
+                         source_bound=source_bound)
+    if scored and arm.get('fidelity_interface') and _real_lean_available(context.get('lean')):
+        iface_check = verify_interface_submission(bundle, arm, unit['dossier'], context['lean']['path'])
+        if iface_check is not None:
+            formal_extra['interface_verification'] = iface_check
     valid = sheet['status'] == 'valid'
     final = {'schema_version': 1, 'unit': unit['id'], 'arm': arm['id'], 'arm_fingerprint': arm['fingerprint'],
              'dossier': unit['dossier'], 'variant': unit['variant'], 'repeat': unit['repeat'], 'opaque_id': opaque,

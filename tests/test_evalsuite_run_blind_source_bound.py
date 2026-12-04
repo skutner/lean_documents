@@ -328,6 +328,126 @@ from lean_location import lean_path  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 
+class SourceBoundArchiveTests(unittest.TestCase):
+    def test_unverified_formal_claims_are_blocked_and_original_sheet_is_retained(self):
+        for workspace_count, checker_available, expected in (
+            (0, True, 'missing_workspace'),
+            (2, True, 'ambiguous_workspace'),
+            (1, False, 'checker_unavailable'),
+        ):
+            with self.subTest(expected=expected):
+                root = Path(tempfile.mkdtemp(prefix='sb-archive-', dir=TEST_RUN))
+                campaign = FamilyCampaign(root, dossiers=1, families=['deadlines'])
+
+                def agent(call):
+                    for index in range(workspace_count):
+                        policy = call['cwd'] / 'work' / str(index) / 'audit-policy.md'
+                        policy.parent.mkdir(parents=True)
+                        policy.write_text('- Formalization profile: source-bound-v1\n', encoding='utf-8')
+                    reply = perfect(call)
+                    for row, status in zip(reply['sheet']['claims'], ('proved', 'refuted', 'auxiliary')):
+                        row['formal_status'] = status
+                    return reply
+
+                with mock.patch.object(run_blind, 'toolchain_python', return_value=None), \
+                        mock.patch.object(run_blind, '_real_lean_available', return_value=checker_available), \
+                        mock.patch.object(run_blind, '_skill_scripts_module') as checker, \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                    code = campaign.run(agent, arms=OPT_IN)
+                self.assertEqual(code, 0, errors.getvalue())
+                checker.assert_not_called()
+                self.assertEqual(len(campaign.units()), 2)
+                for unit in campaign.units().values():
+                    bundle = campaign.out / OPT_IN / 'runs' / unit['opaque_id']
+                    retained = json.loads((bundle / 'agent' / run_blind.SHEET).read_text(encoding='utf-8'))
+                    findings = json.loads((bundle / 'findings.json').read_text(encoding='utf-8'))
+                    self.assertEqual([row['formal_status'] for row in retained['claims'][:3]],
+                                     ['proved', 'refuted', 'auxiliary'])
+                    self.assertEqual([row['formal_status'] for row in findings[:3]], ['blocked'] * 3)
+                    self.assertEqual(unit['formal_claims_stripped'], 3)
+                    check = json.loads((bundle / 'source-bound-verification.json').read_text(encoding='utf-8'))
+                    self.assertEqual(check, unit['source_bound_verification'])
+                    self.assertEqual((check['status'], check['formal_claims_demoted']), (expected, 3))
+
+    def test_tampered_prepared_case_never_reaches_checker(self):
+        for change, expected_path in (
+            ('report', 'input/report.md'),
+            ('sources', 'source paths or bytes'),
+            ('extra_source', 'source paths or bytes'),
+            ('extraction', 'Unexpected prepared input'),
+            ('staged_case', 'case/report.md'),
+            ('symlink', 'Unsafe or unreadable file'),
+            ('hardlink', 'Unsafe or unreadable file'),
+        ):
+            with self.subTest(change=change):
+                root = Path(tempfile.mkdtemp(prefix='sb-tampered-', dir=TEST_RUN))
+                campaign = FamilyCampaign(root, dossiers=1, families=['deadlines'])
+                outside = root / 'outside.md'
+                outside.write_text('Outside input\n', encoding='utf-8')
+
+                def agent(call):
+                    cwd = call['cwd']
+                    workspace = cwd / 'work/submitted'
+                    source_dir = workspace / 'input/sources/1'
+                    shutil.copytree(cwd / 'case/sources', source_dir)
+                    report = workspace / 'input/report.md'
+                    shutil.copyfile(cwd / 'case/report.md', report)
+                    (workspace / 'audit-policy.md').write_text(
+                        '- Formalization profile: source-bound-v1\n', encoding='utf-8')
+                    if change == 'report':
+                        report.write_text('Changed report\n', encoding='utf-8')
+                    if change == 'sources':
+                        next(source_dir.rglob('*.md')).write_text('Changed source\n', encoding='utf-8')
+                    if change == 'extra_source':
+                        (source_dir / 'extra.md').write_text('Extra source\n', encoding='utf-8')
+                    if change == 'extraction':
+                        (workspace / 'input/extraction-index.md').write_text('Extra record\n', encoding='utf-8')
+                    if change == 'staged_case':
+                        (cwd / 'case/report.md').write_text('Changed staged report\n', encoding='utf-8')
+                    if change == 'symlink':
+                        (workspace / 'external.md').symlink_to(outside)
+                    if change == 'hardlink':
+                        os.link(outside, workspace / 'external.md')
+                    reply = perfect(call)
+                    reply['sheet']['claims'][0]['formal_status'] = 'proved'
+                    return reply
+
+                with mock.patch.object(run_blind, 'toolchain_python', return_value=None), \
+                        mock.patch.object(run_blind, '_real_lean_available', return_value=True), \
+                        mock.patch.object(run_blind, 'probe_platform_ready', return_value=True), \
+                        mock.patch.object(run_blind, '_skill_scripts_module') as checker, \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                    code = campaign.run(agent, arms=OPT_IN)
+                self.assertEqual(code, 0, errors.getvalue())
+                checker.assert_not_called()
+                for unit in campaign.units().values():
+                    check = unit['source_bound_verification']
+                    self.assertIn(expected_path, check['detail'])
+                    self.assertEqual(check['status'], 'error' if change in {'symlink', 'hardlink'} else 'input_mismatch')
+                    self.assertEqual(check['formal_claims_demoted'], 1)
+
+    def test_credit_requires_the_registered_anchor_status_and_proof_reference(self):
+        proof = {'report_anchor': 'A01', 'status': 'proved', 'relation': 'supports',
+                 'reference_kind': 'proof', 'proof_reference': 'retained.lean', 'baseline_checked': True}
+        cases = {
+            'exact': ({}, 'proved'),
+            'wrong_anchor': ({'report_anchor': 'A02'}, 'proved'),
+            'wrong_relation': ({'relation': 'refutes'}, 'proved'),
+            'wrong_status': ({'status': 'refuted', 'relation': 'refutes'}, 'proved'),
+            'auxiliary': ({'status': 'auxiliary', 'reference_kind': 'auxiliary'}, 'proved'),
+            'missing_proof': ({'proof_reference': None}, 'proved'),
+            'blocked_baseline': ({'baseline_checked': False}, 'proved'),
+        }
+        for case, (changes, submitted) in cases.items():
+            with self.subTest(case=case):
+                record = {'status': 'checked', 'claim_checks': {'C01': {**proof, **changes}}}
+                findings = [{'claim_id': 'C01', 'formal_status': submitted}]
+                run_blind.gate_source_bound_findings(findings, {'C01': 'A01'}, record)
+                retained = case == 'exact'
+                self.assertEqual(findings[0]['formal_status'], submitted if retained else 'blocked')
+                self.assertEqual(record['formal_claims_demoted'], int(not retained))
+
+
 @unittest.skipUnless(lean_path().is_file() and run_blind.probe_platform_ready(),
                      'Requires Lean 4.24.0 and Linux Bubblewrap or macOS Seatbelt')
 class SandboxedFormalExecutionTests(unittest.TestCase):
@@ -441,12 +561,46 @@ class SandboxedFormalExecutionTests(unittest.TestCase):
             self.assertEqual(len(verified), 1)
             cid, status = next(iter(verified.items()))
             self.assertIn(status, ('proved', 'refuted'))
-            self.assertEqual(u['source_bound_verification']['formal_claims_demoted'], 1)
+            replay = u['source_bound_verification']
+            self.assertEqual(replay['formal_claims_demoted'], 1)
+            self.assertEqual(replay['accepted_proofs'], 1)
+            self.assertEqual(replay['mutant_budget'], 64)
             bundle = campaign.out / OPT_IN / 'runs' / u['opaque_id']
+            proof = replay['claim_checks'][cid]
+            self.assertTrue(proof['matches_report_anchor'])
+            self.assertTrue(proof['baseline_checked'])
+            self.assertEqual(proof['flags'], [])
+            self.assertEqual(proof['relation'], 'supports' if status == 'proved' else 'refutes')
+            self.assertTrue((bundle / proof['proof_reference']).is_file())
+            self.assertTrue((bundle / proof['baseline_log']).is_file())
+            self.assertGreater(proof['mutants_lean_runs'], 0)
+            self.assertLessEqual(proof['mutants_lean_runs'], proof['mutants_attempted'])
+            self.assertLessEqual(proof['mutants_attempted'], proof['mutants_scheduled'])
+            self.assertLess(proof['mutants_lean_runs'], replay['mutant_budget'])
             findings = {f['claim_id']: f['formal_status'] for f in json.loads((bundle / 'findings.json').read_text())}
             self.assertEqual(findings[cid], status)
             other_blocked = [k for k, v in findings.items() if k != cid and v == 'blocked']
             self.assertEqual(len(other_blocked), 1)
+
+        unit = units[0]
+        bundle = campaign.out / OPT_IN / 'runs' / unit['opaque_id']
+        original_files = folder_files(bundle)
+        case_files = {f'case/{path}': digest
+                      for path, digest in folder_files(bundle / 'agent/case').items()}
+        evidence_bundle = self.root / 'supplemental'
+        evidence_bundle.mkdir()
+        lean_info = {'path': str(self.lean_bin),
+                     'version': subprocess.check_output([self.lean_bin, '--version'], text=True)}
+        replay = run_blind.verify_source_bound_submission(
+            bundle, lean_info, case_files, [], evidence_bundle=evidence_bundle)
+        self.assertEqual(replay['status'], 'checked', replay)
+        self.assertEqual(replay['claims'], unit['source_bound_verification']['claims'])
+        self.assertEqual(folder_files(bundle), original_files)
+        self.assertEqual({path.name for path in evidence_bundle.iterdir()}, {'source-bound-verification'})
+        self.assertTrue((evidence_bundle / 'source-bound-verification/results.md').is_file())
+        for check in replay['claim_checks'].values():
+            self.assertTrue((evidence_bundle / check['proof_reference']).is_file())
+            self.assertTrue((evidence_bundle / check['baseline_log']).is_file())
 
     def test_interface_arm_compiles_valid_candidate_and_scores_under_sandbox_runner(self):
         from evalsuite import fidelity_score as score

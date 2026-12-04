@@ -225,7 +225,8 @@ def mutations(type_: c.TypeSpec, value: c.Value,
     """Valid deterministic alternatives only; generated ints use money's deltas."""
     candidates = []
     if isinstance(type_, c.ListType):
-        if value:
+        # A filtered list can be symbolic until Lean evaluates it.
+        if isinstance(value, tuple) and value:
             candidates = [value[1:], (value[0],) + value]
     elif isinstance(type_, c.ScalarType):
         kind = type_.kind
