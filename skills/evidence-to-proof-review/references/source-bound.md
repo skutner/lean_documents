@@ -184,18 +184,24 @@ Only `Rules.lean` is authored. Extra model files reject the profile. Rechecking
 regenerates everything in memory and requires byte-for-byte agreement; it does
 not repair a tampered file. Explicit `regenerate` replaces generated artifacts.
 
-Run in the agent's reviewed sandbox. The launcher convention is the same as the
+Run in a reviewed no-network sandbox. The launcher convention is the same as the
 existing proof helper: a command prefix followed by the Lean executable, then
-`--version` or the generated file. Supply a reviewed no-network Bubblewrap prefix
-as one shell-quoted argument. The helper splits it into argv and never invokes a
-shell. It does not provision a sandbox or infer permission to execute elsewhere.
-The coordinator supplies `LEAN` and `REVIEWED_PREFIX`. Missing sandbox blocks
-formal execution. The profile runs only regenerated compilation units, not an
-agent-authored theorem file or a historical validation model.
+`--version` or the generated file. Pass `--command-prefix auto` to select the
+host's built-in no-network sandbox automatically (Bubblewrap `bwrap --unshare-net`
+on Linux, or Seatbelt `/usr/bin/sandbox-exec` with `(deny default)` and
+`(deny network*)` on macOS), `--command-prefix bwrap` or `--command-prefix seatbelt`
+to require a specific backend, or an explicit reviewed command prefix as one
+shell-quoted argument. The helper never invokes a shell and never falls back to
+unsandboxed execution. Missing sandbox blocks formal execution. When an audit
+runs inside an outer macOS Seatbelt sandbox (where macOS forbids nested
+`sandbox-exec`), run `regenerate` and complete the workspace; `evalsuite/run_blind.py`
+executes the host-side no-network sandbox check on the archived workspace. The
+profile runs only regenerated compilation units, not an agent-authored theorem
+file or a historical validation model.
 
 ```sh
 python3 "$SKILL/scripts/source_bound_audit.py" check --workspace "$WORKSPACE" \
-  --lean "$LEAN" --command-prefix "$REVIEWED_PREFIX"
+  --lean "$LEAN" --command-prefix "${REVIEWED_PREFIX:-auto}"
 ```
 
 This individual check can run before findings and traces are complete. It retains

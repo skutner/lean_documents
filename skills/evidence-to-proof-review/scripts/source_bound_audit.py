@@ -301,10 +301,19 @@ def fingerprints(root):
     return extra + implementation_hashes()
 
 
-def command(args):
+def command(args, *, workspace: Path | None = None, scratch_dir: Path | None = None):
     executable = shutil.which(str(args.lean)) or str(Path(args.lean).resolve())
     prefix = getattr(args, 'command_prefix', ()) or ()
     if isinstance(prefix, str):
+        stripped = prefix.strip()
+        if stripped in {'auto', 'seatbelt', 'bwrap'}:
+            if workspace is None or scratch_dir is None:
+                return ()
+            if stripped == 'seatbelt':
+                return p.seatbelt_sandbox(executable, read_roots=(workspace,), scratch_dir=scratch_dir)
+            if stripped == 'bwrap':
+                return p.bwrap_sandbox(executable, scratch_dir=scratch_dir)
+            return p.default_sandbox(executable, read_roots=(workspace,), scratch_dir=scratch_dir)
         prefix = tuple(shlex.split(prefix))
     return (*prefix, executable) if prefix else ()
 
@@ -317,38 +326,46 @@ def run(root, args, *, findings=None):
     history = path(root, 'tmp/source-bound-checks', exists=False)
     history.mkdir(parents=True, exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix='run-', dir=history))
-    sandbox = command(args)
-    # Same launcher convention as markdown_proofs: executable (or prefix plus
-    # executable) followed by --version/unit. No shell, no ambient Lean imports.
-    if any(r.target for r in state.rendered) and sandbox:
-        if Path(sandbox[0]).name != 'bwrap' or not ({'--unshare-net', '--unshare-all'} & set(sandbox)) or '--share-net' in sandbox:
-            raise c.ContractError('A reviewed no-network Bubblewrap prefix is required')
-        from markdown_proofs import _execute
-        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(attempt), 'LEAN_PATH': '', 'LANG': 'C.UTF-8'}
-        output = _execute([*sandbox, '--version'], attempt, attempt / 'version.md', env, 10)
-        match = re.search(r'\bversion ([^\s,;()]+)', output)
-        version = require_profile(root)['Lean version']
-        if not match or match[1] != audit.validate_lean_version(version):
-            raise c.ContractError(f'Lean {version} required; observed {output.strip()}')
-    def batch(facts, rules):
-        return aggregate(render_claim(claim, facts, rules, claim.proof_relation) for claim in state.claims)
-    engine = p.ProofEngine(f.generate_facts, render_claim, f.recompute, aggregate_claims=batch)
-    results, proof_results = [], []
-    with p.using_engine(engine):
-        for rendered in state.rendered:
-            result = g.check_guards(root, rendered, state.facts, state.rules, state.authored,
-                budget=c.GuardBudget(), attempt_directory=attempt / rendered.claim.id, sandbox_command=sandbox)
-            results.append((rendered, result))
-            if result.proof_reference:
-                reference = Path(result.proof_reference).relative_to(root).as_posix()
-                log = next(str(Path(v).relative_to(root)) for v in result.logs if v.endswith('baseline.log.md'))
-                output = text(root / log)
-                groups = re.findall(r'depends on axioms:\s*\[([^\]]*)\]', output, re.S)
-                axioms = sorted({a.strip() for group in groups for a in group.split(',') if a.strip()})
-                proof_results.append(dict(claim_id=rendered.claim.id, module='SourceBound.Claims',
-                    theorem=c.lean_claim_name(rendered.claim.id), target=rendered.target,
-                    relation='auxiliary' if result.decision.reference_kind == 'auxiliary' else str(rendered.relation),
-                    axioms=axioms, check_file=reference, log=log))
+    scratch_dir = attempt / '.scratch'
+    try:
+        sandbox = command(args, workspace=root, scratch_dir=scratch_dir)
+        # Same launcher convention as markdown_proofs: executable (or prefix plus
+        # executable) followed by --version/unit. No shell, no ambient Lean imports.
+        if any(r.target for r in state.rendered) and sandbox:
+            if not p.is_reviewed_sandbox(sandbox, attempt=attempt):
+                raise c.ContractError('A reviewed no-network sandbox prefix (Bubblewrap on Linux or Seatbelt on macOS) is required')
+            from markdown_proofs import _execute
+            seatbelt_params = p._seatbelt_params(sandbox)
+            run_cwd = Path(seatbelt_params['SCRATCH']) if seatbelt_params else attempt
+            run_cwd.mkdir(parents=True, exist_ok=True)
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(run_cwd),
+                   'TMPDIR': str(run_cwd), 'LEAN_PATH': '', 'LANG': 'C.UTF-8'}
+            output = _execute([*sandbox, '--version'], run_cwd, attempt / 'version.md', env, 10)
+            match = re.search(r'\bversion ([^\s,;()]+)', output)
+            version = require_profile(root)['Lean version']
+            if not match or match[1] != audit.validate_lean_version(version):
+                raise c.ContractError(f'Lean {version} required; observed {output.strip()}')
+        def batch(facts, rules):
+            return aggregate(render_claim(claim, facts, rules, claim.proof_relation) for claim in state.claims)
+        engine = p.ProofEngine(f.generate_facts, render_claim, f.recompute, aggregate_claims=batch)
+        results, proof_results = [], []
+        with p.using_engine(engine):
+            for rendered in state.rendered:
+                result = g.check_guards(root, rendered, state.facts, state.rules, state.authored,
+                    budget=c.GuardBudget(), attempt_directory=attempt / rendered.claim.id, sandbox_command=sandbox)
+                results.append((rendered, result))
+                if result.proof_reference:
+                    reference = Path(result.proof_reference).relative_to(root).as_posix()
+                    log = next(str(Path(v).relative_to(root)) for v in result.logs if v.endswith('baseline.log.md'))
+                    output = text(root / log)
+                    groups = re.findall(r'depends on axioms:\s*\[([^\]]*)\]', output, re.S)
+                    axioms = sorted({a.strip() for group in groups for a in group.split(',') if a.strip()})
+                    proof_results.append(dict(claim_id=rendered.claim.id, module='SourceBound.Claims',
+                        theorem=c.lean_claim_name(rendered.claim.id), target=rendered.target,
+                        relation='auxiliary' if result.decision.reference_kind == 'auxiliary' else str(rendered.relation),
+                        axioms=axioms, check_file=reference, log=log))
+    finally:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
     after = dict(md.fingerprints(root))
     # New retained attempts are the only dependencies allowed to appear during a run.
     stable = lambda pairs: {k: v for k, v in pairs.items() if not k.startswith('tmp/source-bound-checks/')}
@@ -395,7 +412,7 @@ def main(argv=None):
             sub.add_argument('--unit-source')
         if name == 'check':
             sub.add_argument('--lean', default='lean')
-            sub.add_argument('--command-prefix', default='', help='Reviewed no-network sandbox prefix, shell-quoted as one argument; never executed by a shell')
+            sub.add_argument('--command-prefix', default='', help='Reviewed no-network sandbox prefix (Bubblewrap, Seatbelt, or auto/seatbelt/bwrap); never executed by a shell')
     args = parser.parse_args(argv)
     try:
         if args.operation == 'shapes':

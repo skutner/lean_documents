@@ -78,7 +78,7 @@ Optional `pdftotext`, `pdftoppm` and `tesseract` extractors must be installed sy
 
 ### Current state of the hosts
 
-Not done yet: `tools/toolchain.json` carries no SHA-256 pins (every `sha256` is `null`, and the Python entries still hold `<PATCH>` and `<RELEASE>` placeholders), so `setup-toolchain.mjs` refuses to download anything and nothing has been downloaded. Lean is therefore installed on no host by this repository yet. On a host without Lean, the Lean tests are skipped and the `lean_version` and `lean_check` rows of the sandbox check fail until Lean is installed. The macOS development host has only the system Python 3.9, so it cannot run the Python suites or the `python` and `helper_import` rows of the sandbox check until the setup script has installed Python. No live agent run on macOS is documented here. The rest of this file describes the finished state, with pins present.
+`tools/toolchain.json` carries verified SHA-256 pins for Lean 4.24.0 (`leanprover/lean4` `v4.24.0`) and standalone CPython 3.12.16 (`astral-sh/python-build-standalone` `20261201`) across all four supported platforms (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`). Run `node tools/setup-toolchain.mjs` once per checkout to install Lean into `tmp/toolchains/<folder>` (and standalone Python 3.12.16 when no system interpreter at 3.12 or later is found). On a fresh checkout before `setup-toolchain.mjs` has been run, Lean tests are skipped unless `AUDIT_TEST_LEAN` is set, and the `lean_version` and `lean_check` rows of the sandbox check fail until Lean is installed. No live agent run on macOS is documented here.
 
 ### The pinned toolchain
 

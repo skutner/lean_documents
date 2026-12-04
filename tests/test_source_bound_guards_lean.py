@@ -18,11 +18,14 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'skills/evidence-to-proof-review/scripts'))
 import source_bound_contract as c
 import source_bound_proofs as p
 
-LEAN = os.environ.get('AUDIT_TEST_LEAN')
+from lean_location import lean_path
+
+LEAN = str(lean_path()) if lean_path().is_file() else os.environ.get('AUDIT_TEST_LEAN')
 TYPES = ROOT / 'skills/evidence-to-proof-review/assets/source_bound/Types.lean'
 
 
@@ -260,16 +263,20 @@ class MutationAndDependencyTests(unittest.TestCase):
 
 
 @unittest.skipUnless(LEAN or sys.platform.startswith('linux'),
-                     'AUDIT_TEST_LEAN is unset; real Lean checks require the Linux host')
+                     'Lean toolchain is not installed and AUDIT_TEST_LEAN is unset')
 class LeanGuardTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(LEAN, 'Required Linux check: AUDIT_TEST_LEAN is unset')
-        self.assertTrue(Path(LEAN).is_file(), 'AUDIT_TEST_LEAN must point to Lean')
-        self.assertIsNotNone(shutil.which('bwrap'), 'Required no-network sandbox missing')
+        self.assertTrue(LEAN, 'Lean executable is required')
+        self.assertTrue(Path(LEAN).is_file(), 'AUDIT_TEST_LEAN / toolchain must point to Lean')
         (ROOT / 'tmp').mkdir(exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix='sb-guards-', dir=ROOT / 'tmp'))
-        self.sandbox = (shutil.which('bwrap'), '--unshare-net', '--die-with-parent',
-                        '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', LEAN)
+        self.scratch = self.root / 'tmp/seatbelt-scratch'
+        self.sandbox = p.default_sandbox(
+            LEAN,
+            read_roots=(self.root, ROOT / 'tests/fixtures/source_bound/guards'),
+            scratch_dir=self.scratch,
+        )
+        self.assertTrue(self.sandbox, 'Required no-network sandbox (bwrap on Linux or sandbox-exec on macOS) missing')
         self.engine = p.ProofEngine(generate, render, recompute)
         self.authored = (c.GeneratedFile('models/Rules.lean', 'import SourceBound.Facts\n'),)
         self.attempt = self.root / 'tmp/attempt'
@@ -299,8 +306,10 @@ class LeanGuardTests(unittest.TestCase):
 
     def test_lean_catalogue_application_order(self):
         source = ROOT / 'tests/fixtures/source_bound/guards/catalogue_api.lean'
-        result = subprocess.run((*self.sandbox, str(source)), capture_output=True, text=True,
-                                timeout=10, env={'PATH': os.environ['PATH'], 'LEAN_PATH': ''})
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run((*self.sandbox, str(source)), cwd=self.scratch, capture_output=True, text=True,
+                                timeout=10, env={'PATH': os.environ['PATH'], 'HOME': str(self.scratch),
+                                                 'TMPDIR': str(self.scratch), 'LEAN_PATH': ''})
         (self.root / 'catalogue.log.md').write_text(result.stdout + result.stderr)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('List.all', result.stdout)

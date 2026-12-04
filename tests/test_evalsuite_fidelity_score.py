@@ -198,7 +198,6 @@ class ScoreUnitTests(ScoreCase):
             'def model := true\n',
             'namespace Candidate\nopen Approvals in\ndef model := true\nend Candidate\n',
             'namespace Candidate\nopen Std\ndef model := true\nend Candidate\n',
-            'namespace Candidate\ndef «model.rule» := true\nend Candidate\n',
         ]
         for source in bodies:
             with self.subTest(source=source):
@@ -206,6 +205,11 @@ class ScoreUnitTests(ScoreCase):
                 audit.inspect_model(path)
                 with self.assertRaises(audit.AuditError):
                     score.inspect_submission(audit, path, 'approvals')
+        path.write_text('namespace Candidate\ndef «model.rule» := true\nend Candidate\n')
+        with self.assertRaises(audit.AuditError):
+            audit.inspect_model(path)
+        with self.assertRaises(audit.AuditError):
+            score.inspect_submission(audit, path, 'approvals')
         path.write_text('namespace Candidate\ndef model := true\nend Candidate\n')
         score.inspect_submission(audit, path, 'approvals')
 

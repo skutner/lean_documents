@@ -32,6 +32,9 @@ MANIFEST = json.loads((BASELINE / 'manifest.json').read_text(encoding='utf-8'))
 COMMIT = '569a4d89f8c9a6013e004f964454c64c390932d1'
 AUDIT = 'scripts/markdown_audit.py'
 AUDIT_BLOB = '59286045c5ac1dd8aa7c652b5e1089cd381807a2'     # git blob of the original helper at the commit
+PRODUCT_AUDIT = 'scripts/audit.py'
+PRODUCT_AUDIT_BLOB = 'c2773e7b5aa41b0b0db90f4585c8dc0ea84fa5d0'  # git blob of original audit.py at 569a4d89
+BASELINE_RESTORED = (PRODUCT_AUDIT, AUDIT)
 PLAIN_ARMS = ('skill-no-lean', 'skill-lean', 'skill-lean-interface')
 OPT_IN = 'skill-lean-source-bound'
 # SHA-256 of the files of the three original arms, as committed: they must stay byte-identical.
@@ -62,9 +65,11 @@ def profile_files():
 
 class BaselineTests(unittest.TestCase):
     def test_original_helper_is_pinned_to_the_git_blob_without_git(self):
-        data = (BASELINE / 'markdown_audit.py').read_bytes()
-        self.assertEqual(hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(), AUDIT_BLOB)
-        self.assertEqual(sha256(data), MANIFEST['files'][AUDIT])
+        for rel, name, blob in ((AUDIT, 'markdown_audit.py', AUDIT_BLOB),
+                                (PRODUCT_AUDIT, 'audit.py', PRODUCT_AUDIT_BLOB)):
+            data = (BASELINE / name).read_bytes()
+            self.assertEqual(hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(), blob, name)
+            self.assertEqual(sha256(data), MANIFEST['files'][rel], name)
         self.assertEqual(run_blind.SKILL_BASELINE_AUDIT, BASELINE / 'markdown_audit.py')
 
     def test_manifest_lists_the_original_folder_and_no_profile_file(self):
@@ -83,9 +88,11 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue({'scripts/source_bound_audit.py', 'references/source-bound.md',
                          'assets/source_bound/Types.lean'} <= set(added))
         changed = sorted(name for name in MANIFEST['files'] if current.get(name) != MANIFEST['files'][name])
-        self.assertEqual(changed, [AUDIT], 'only the helper differs from the original folder')
-        self.assertEqual(sha256((BASELINE / 'markdown_audit.py').read_bytes()), MANIFEST['files'][AUDIT])
-        self.assertNotEqual(current[AUDIT], MANIFEST['files'][AUDIT])
+        self.assertEqual(changed, sorted(BASELINE_RESTORED), 'only the baseline-preserved scripts differ from 569a4d89')
+        for rel, (_, baseline_file) in dict(run_blind.SKILL_BASELINE_FILES).items() if False else [
+                (AUDIT, (None, BASELINE / 'markdown_audit.py')), (PRODUCT_AUDIT, (None, BASELINE / 'audit.py'))]:
+            self.assertEqual(sha256(baseline_file.read_bytes()), MANIFEST['files'][rel])
+            self.assertNotEqual(current[rel], MANIFEST['files'][rel])
 
     def test_original_files_of_the_three_original_arms_are_unchanged(self):
         for name, digest in ORIGINAL_FILES.items():
@@ -156,8 +163,9 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(sorted(name for name in files if run_blind.is_source_bound_path(name)), profile_files())
         self.assertTrue(set(profile_files()) <= set(files))
         self.assertNotEqual(files[AUDIT], MANIFEST['files'][AUDIT])
+        self.assertNotEqual(files[PRODUCT_AUDIT], MANIFEST['files'][PRODUCT_AUDIT])
         self.assertEqual({name for name in files if files[name] != MANIFEST['files'].get(name)},
-                         set(profile_files()) | {AUDIT})
+                         set(profile_files()) | set(BASELINE_RESTORED))
         # The campaign records the skill as the original arms saw it, and the whole folder for the opt-in arm.
         stored = json.loads((campaign.out / 'campaign.json').read_text())
         self.assertEqual(stored['skill_sha256'], seen[PLAIN_ARMS[0]][0][1])
@@ -302,6 +310,170 @@ class ArmSpecTests(unittest.TestCase):
               'references/formalization.md', 'SKILL.md']
         self.assertEqual([name for name in yes if run_blind.is_source_bound_path(name)], yes)
         self.assertEqual([name for name in no if run_blind.is_source_bound_path(name)], [])
+
+    def test_default_arms_file_auto_selects_fidelity_arms_when_requested_without_changing_fingerprints(self):
+        auto_root = Path(tempfile.mkdtemp(prefix='auto-arms-', dir=TEST_RUN))
+        campaign = FamilyCampaign(auto_root / 'auto-arms', dossiers=1, families=['approvals'])
+        with mock.patch.object(run_blind, 'toolchain_python', return_value=None), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            code = run_blind.main(campaign.argv('plan', arms='skill-lean-interface,skill-lean-source-bound'))
+        self.assertEqual(code, 0, errors.getvalue())
+        baseline = run_blind.load_arms()
+        extended = run_blind.load_arms(ARMS_FILE)
+        for name in ('plain', 'skill-no-lean', 'skill-lean'):
+            self.assertEqual(baseline[name]['fingerprint'], extended[name]['fingerprint'])
+
+
+from lean_location import lean_path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+
+@unittest.skipUnless(lean_path().is_file() and run_blind.probe_platform_ready(),
+                     'Requires Lean 4.24.0 and Linux Bubblewrap or macOS Seatbelt')
+class SandboxedFormalExecutionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix=self._testMethodName[:35] + '-', dir=TEST_RUN))
+        self.real_lean = lean_path().resolve()
+        # Copy or hardlink/stage Lean inside an isolated toolchain directory outside REPO so check_layout accepts --lean.
+        self.lean_dir = Path(tempfile.mkdtemp(prefix='blind-lean-test-'))
+        self.addCleanup(lambda: shutil.rmtree(self.lean_dir, ignore_errors=True))
+        toolchain_src = self.real_lean.parent.parent
+        for sub in ('bin', 'lib'):
+            shutil.copytree(toolchain_src / sub, self.lean_dir / sub, symlinks=True)
+        self.lean_bin = self.lean_dir / 'bin/lean'
+        patch = mock.patch.object(run_blind, 'toolchain_python', return_value=None)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_source_bound_arm_runs_host_sandboxed_formal_checks_and_demotes_unverified_claims(self):
+        campaign = FamilyCampaign(self.root / 'sb-campaign', dossiers=1, families=['deadlines'])
+        campaign.lean = self.lean_bin
+        sys.path.insert(0, str(SKILL / 'scripts'))
+        import datetime as _dt
+        import re as _re
+        import markdown_audit as md
+        import source_bound_audit as sb
+
+        def agent(call):
+            cwd = call['cwd']
+            ws = Path(md.prepare(SimpleNamespace(
+                brief=None, report=str(cwd / 'case/report.md'),
+                sources=[str(cwd / 'case/sources')], temp_root=str(cwd / 'work'),
+                lean_version='4.24.0', formalization_profile='source-bound-v1',
+                locale='en', source_locale=[], ocr_language='eng', extract_timeout=10, max_pages=None,
+            )))
+            report_text = (ws / 'input/report.md').read_text(encoding='utf-8')
+            report_passages = md.audit.paragraphs(report_text)
+            # Match the plain notice deadline claim: "**Cxx.** The reply deadline for notice Nxx is YYYY-MM-DD."
+            claim_pat = _re.compile(r'The reply deadline for notice (N[0-9]+) is ([0-9]{4}-[0-9]{2}-[0-9]{2})\.')
+            rep_anchor = notice_id = rep_due = rep_line = None
+            for anchor, passage in report_passages.items():
+                m = claim_pat.search(passage.strip())
+                if m:
+                    rep_anchor, notice_id, rep_due, rep_line = anchor, m.group(1), m.group(2), passage.strip()
+                    break
+            self.assertIsNotNone(rep_anchor, 'Expected a plain reply deadline claim in deadlines report')
+
+            policy_file = next((ws / 'input/sources').rglob('policy.md'))
+            policy_rel = policy_file.relative_to(ws).as_posix()
+            policy_passages = md.audit.paragraphs(policy_file.read_text(encoding='utf-8'))
+            r1_m = _re.search(r'before ([0-9]{4}-[0-9]{2}-[0-9]{2})\. Its reply period is ([0-9]+ days)\.',
+                              policy_passages['R-01'])
+            r2_m = _re.search(r'on or after ([0-9]{4}-[0-9]{2}-[0-9]{2})\. Its reply period is ([0-9]+ days)\.',
+                              policy_passages['R-02'])
+            cutoff = r1_m.group(1)
+
+            reg_file = next((ws / 'input/sources').rglob('register.md'))
+            reg_rel = reg_file.relative_to(ws).as_posix()
+            reg_g01 = md.audit.paragraphs(reg_file.read_text(encoding='utf-8'))['G-01']
+            reg_line = next(line for line in reg_g01.splitlines() if f'| {notice_id} |' in line)
+            issued_date = _re.search(r'([0-9]{4}-[0-9]{2}-[0-9]{2})', reg_line).group(1)
+            use_r1 = issued_date < cutoff
+            rule_anchor = 'R-01' if use_r1 else 'R-02'
+            rule_quote = policy_passages[rule_anchor]
+            days_tok = r1_m.group(2) if use_r1 else r2_m.group(2)
+
+            sb.add_fact(SimpleNamespace(workspace=str(ws), id='start', type='date',
+                                        source=reg_rel, anchor='G-01',
+                                        quote=reg_line, token=issued_date, occurrence=0,
+                                        quote_occurrence=0, unit_source=None))
+            sb.add_fact(SimpleNamespace(workspace=str(ws), id='days', type='nat',
+                                        source=policy_rel, anchor=rule_anchor,
+                                        quote=rule_quote, token=days_tok, occurrence=0,
+                                        quote_occurrence=0, unit_source=None))
+            sb.add_fact(SimpleNamespace(workspace=str(ws), id='due', type='date',
+                                        source='input/report.md', anchor=rep_anchor,
+                                        quote=rep_line, token=rep_due, occurrence=0,
+                                        quote_occurrence=0, unit_source=None))
+            days_int = int(days_tok.split()[0])
+            expected_due = (_dt.date.fromisoformat(issued_date) + _dt.timedelta(days=days_int)).isoformat()
+            relation = 'supports' if expected_due == rep_due else 'refutes'
+            claimed_formal = 'proved' if relation == 'supports' else 'refuted'
+            target_cid = next(c_id for c_id, a in run_blind.claim_anchors(report_passages).items() if a == rep_anchor)
+            (ws / 'source-bound/claims.md').write_text(
+                f'# Source-bound claims\n\n## Claim {target_cid}\nReport-anchor: {rep_anchor}\n'
+                f'Shape: date_add\nVersion: 1\nPolarity: positive\nProof-relation: {relation}\n'
+                'Rules:\nScope:\nRationale: Compare issued notice date plus policy reply period against reported deadline.\n'
+                'Slot start: start\nSlot days: days\nSlot due: due\n',
+                encoding='utf-8',
+            )
+            sb.regenerate(ws)
+            ans = perfect(call)['sheet']
+            demoted_cid = None
+            for item in ans['claims']:
+                if item['claim_id'] == target_cid:
+                    item['formal_status'] = claimed_formal
+                elif demoted_cid is None:
+                    # Claim a formal proof on another claim without registering it in source-bound -> must be demoted!
+                    demoted_cid = item['claim_id']
+                    item['formal_status'] = 'proved'
+            return {'sheet': ans}
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            code = campaign.run(agent, arms=OPT_IN)
+        self.assertEqual(code, 0, errors.getvalue())
+        units = list(campaign.units().values())
+        self.assertEqual(len(units), 2)
+        for u in units:
+            self.assertIn('source_bound_verification', u)
+            self.assertEqual(u['source_bound_verification']['status'], 'checked', u['source_bound_verification'])
+            verified = u['source_bound_verification']['claims']
+            self.assertEqual(len(verified), 1)
+            cid, status = next(iter(verified.items()))
+            self.assertIn(status, ('proved', 'refuted'))
+            self.assertEqual(u['source_bound_verification']['formal_claims_demoted'], 1)
+            bundle = campaign.out / OPT_IN / 'runs' / u['opaque_id']
+            findings = {f['claim_id']: f['formal_status'] for f in json.loads((bundle / 'findings.json').read_text())}
+            self.assertEqual(findings[cid], status)
+            other_blocked = [k for k, v in findings.items() if k != cid and v == 'blocked']
+            self.assertEqual(len(other_blocked), 1)
+
+    def test_interface_arm_compiles_valid_candidate_and_scores_under_sandbox_runner(self):
+        from evalsuite import fidelity_score as score
+        from tests.test_evalsuite_fidelity_score import fixture_submission
+        campaign = FamilyCampaign(self.root / 'iface-campaign', dossiers=1, families=['approvals'])
+        campaign.lean = self.lean_bin
+
+        def agent(call):
+            key = json.loads((campaign.draft / (call['dossier'] + '.json')).read_text())
+            source = fixture_submission(score.FAMILIES['approvals'], key,
+                                        self.root / ('emit-' + call['cwd'].name), call['variant'])
+            dest = call['cwd'] / 'work/fidelity/Candidate.lean'
+            dest.parent.mkdir(parents=True)
+            dest.write_text(source, encoding='utf-8')
+            return perfect(call)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            code = campaign.run(agent, arms='skill-lean-interface')
+        self.assertEqual(code, 0, errors.getvalue())
+        for u in campaign.units().values():
+            self.assertEqual(u['interface_verification']['status'], 'compiled', u['interface_verification'])
+        scored_out = self.root / 'scored'
+        runner = score.sandbox_lean_runner(self.real_lean)
+        summary = score.score_campaign(campaign.out, campaign.keys, scored_out, runner)
+        self.assertEqual(summary['overall']['outcomes'], {'graded': 2})
+        self.assertEqual(summary['overall']['fact_accuracy']['rate'], 1.0)
+        self.assertEqual(summary['overall']['claim_fidelity']['rate'], 1.0)
 
 
 if __name__ == '__main__':

@@ -21,6 +21,7 @@ and the hashes of the sealed files, and needs the keys folder only to keep it ou
 """
 import argparse
 import contextlib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -35,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -65,11 +67,15 @@ PYTHON_SENTENCE = 'Use {python} wherever these instructions or the skill say pyt
 PYTHON_MINIMUM = (3, 12)
 FIDELITY_ROOT = HERE / 'fidelity_lean'
 # Files the opt-in source-bound profile adds to the skill folder (paths relative to it). An arm that does not opt in
-# is staged the skill as it was at commit 569a4d89: without these files and with the original `markdown_audit.py`,
-# read from this evaluator-side baseline folder (its hash is pinned to the git blob by a test).
+# is staged the skill as it was at commit 569a4d89: without these files and with the original `markdown_audit.py` and
+# `audit.py`, read from this evaluator-side baseline folder (their hashes are pinned to the git blobs by a test).
 SKILL_BASELINE = HERE / 'skill_baseline'
 SKILL_BASELINE_AUDIT = SKILL_BASELINE / 'markdown_audit.py'
 SKILL_AUDIT = 'scripts/markdown_audit.py'
+SKILL_BASELINE_FILES = (
+    ('scripts/markdown_audit.py', SKILL_BASELINE / 'markdown_audit.py'),
+    ('scripts/audit.py', SKILL_BASELINE / 'audit.py'),
+)
 SKILL_IGNORE = ('__pycache__', '*.pyc', '.lake')
 SOURCE_BOUND_REQUIRED = ('scripts/source_bound_audit.py', 'references/source-bound.md', 'assets/source_bound')
 FIDELITY_FAMILIES = ('approvals', 'deadlines', 'ledger', 'packet', 'casework', 'procurement')
@@ -137,8 +143,9 @@ def skill_folder(arm, skill):
     if arm.get('source_bound') or not has_source_bound(skill):
         yield skill
         return
-    if SKILL_BASELINE_AUDIT.is_symlink() or not SKILL_BASELINE_AUDIT.is_file():
-        raise RunError(f'Missing baseline of the original helper: {SKILL_BASELINE_AUDIT}')
+    for _, baseline_file in SKILL_BASELINE_FILES:
+        if baseline_file.is_symlink() or not baseline_file.is_file():
+            raise RunError(f'Missing baseline of the original helper: {baseline_file}')
     plain = shutil.ignore_patterns(*SKILL_IGNORE)
 
     def ignore(directory, names):
@@ -148,13 +155,14 @@ def skill_folder(arm, skill):
     with tempfile.TemporaryDirectory(prefix='skill-view-') as scratch:
         view = Path(scratch) / 'skill'
         shutil.copytree(skill, view, symlinks=True, ignore=ignore)
-        target = view / SKILL_AUDIT
-        if target.is_symlink() or target.is_file():
-            mode = target.lstat().st_mode if not target.is_symlink() else None
-            target.unlink()          # never write through a link into the real skill folder
-            target.write_bytes(SKILL_BASELINE_AUDIT.read_bytes())
-            if mode is not None:
-                target.chmod(stat.S_IMODE(mode))
+        for relative, baseline_file in SKILL_BASELINE_FILES:
+            target = view / relative
+            if target.is_symlink() or target.is_file():
+                mode = target.lstat().st_mode if not target.is_symlink() else None
+                target.unlink()          # never write through a link into the real skill folder
+                target.write_bytes(baseline_file.read_bytes())
+                if mode is not None:
+                    target.chmod(stat.S_IMODE(mode))
         yield view
 
 
@@ -962,6 +970,255 @@ def staged_runs(context, arm):
             for opaque, label in read_json(index).items()}
 
 
+# ---------- Host-sandboxed formal checks (Seatbelt on macOS, Bubblewrap on Linux) ----------
+
+@dataclass(frozen=True)
+class SandboxedLeanResult:
+    returncode: int
+    stdout: str
+    stderr: str = ''
+    seconds: float = 0.0
+
+
+def _skill_scripts_module(name):
+    scripts = REPO / 'skills/evidence-to-proof-review/scripts'
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    spec = importlib.util.spec_from_file_location(f'_run_blind_{name}', scripts / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def formal_sandbox_command(lean, *, read_roots=(), scratch_dir, platform=None, which=shutil.which, seatbelt=SEATBELT):
+    """Build a reviewed no-network Lean sandbox command (Bubblewrap on Linux, Seatbelt on macOS)."""
+    sb_proofs = _skill_scripts_module('source_bound_proofs')
+    return sb_proofs.default_sandbox(
+        lean, read_roots=tuple(read_roots), scratch_dir=scratch_dir,
+        platform=platform, which=which, seatbelt=seatbelt,
+    )
+
+
+def sandbox_lean_runner(executable=None, *, timeout=180):
+    """Sandboxed no-network Lean runner (Bubblewrap on Linux, Seatbelt on macOS) for Candidate/formal checks."""
+    resolved_lean = executable
+
+    def run(path):
+        nonlocal resolved_lean
+        target = Path(path)
+        if target.is_symlink() or not target.is_file():
+            raise RuntimeError(f'Lean input is not a regular file: {target}')
+        data = target.read_bytes()
+        if len(data) > SHEET_LIMIT:
+            raise RuntimeError(f'Lean input exceeds size limit: {target}')
+        lean_bin = resolved_lean or os.environ.get('AUDIT_TEST_LEAN')
+        if not lean_bin:
+            lean_bin = str(toolchain_module().lean_executable(REPO))
+        lean_path = Path(lean_bin)
+        if not lean_path.is_file() or not os.access(str(lean_path), os.X_OK):
+            raise RuntimeError(f'Lean executable is unavailable: {lean_path}')
+        (REPO / 'tmp').mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='lean-stage-', dir=REPO / 'tmp') as stage_raw, \
+                tempfile.TemporaryDirectory(prefix='lean-scratch-', dir=REPO / 'tmp') as scratch_raw:
+            stage = Path(stage_raw).resolve()
+            scratch = Path(scratch_raw).resolve()
+            staged_input = stage / 'Submission.lean'
+            staged_input.write_bytes(data)
+            os.chmod(staged_input, 0o444)
+            cmd = formal_sandbox_command(lean_path, read_roots=(stage,), scratch_dir=scratch)
+            if not cmd:
+                raise RuntimeError('No no-network sandbox available (requires Linux bwrap or macOS /usr/bin/sandbox-exec)')
+            env = {'PATH': '/usr/bin:/bin', 'HOME': str(scratch), 'TMPDIR': str(scratch),
+                   'LEAN_PATH': '', 'LANG': 'C.UTF-8'}
+            started = time.monotonic()
+            done = subprocess.run([*cmd, str(staged_input)], cwd=str(scratch), env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            return SandboxedLeanResult(done.returncode, done.stdout, done.stderr, time.monotonic() - started)
+
+    run.sandboxed = True
+    return run
+
+
+def default_sandbox_lean_runner(path):
+    return sandbox_lean_runner()(path)
+
+
+default_sandbox_lean_runner.sandboxed = True
+
+
+def _real_lean_available(lean_info):
+    return bool(lean_info and isinstance(lean_info.get('version'), str)
+                and lean_info['version'].startswith('Lean (version 4.24.0'))
+
+
+def _find_source_bound_workspace(agent_root):
+    work = Path(agent_root) / 'work'
+    try:
+        info = os.lstat(work)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    candidates = []
+    for folder, dirs, files in os.walk(work, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d))
+                         and d not in {'__pycache__', '.git', '.lake', 'source-bound-checks'})
+        if 'audit-policy.md' in files:
+            rel = Path(folder).relative_to(agent_root).as_posix() + '/audit-policy.md'
+            raw = read_plain(agent_root, rel, SHEET_LIMIT)
+            if raw and b'Formalization profile: source-bound-v1' in raw:
+                candidates.append(Path(folder).relative_to(agent_root))
+    return sorted(candidates)[0] if len(candidates) == 1 else None
+
+
+def _copy_regular_tree(agent_root, rel_workspace, destination):
+    src_base = Path(agent_root) / rel_workspace
+    total = 0
+    for folder, dirs, files in os.walk(src_base, followlinks=False):
+        rel_folder = Path(folder).relative_to(src_base)
+        if rel_folder.parts[:2] == ('tmp', 'source-bound-checks'):
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d))
+                         and d not in {'__pycache__', '.git', '.lake'})
+        for name in sorted(files):
+            if name.endswith(('.pyc', '.olean', '.ilean', '.so', '.o', '.a')):
+                continue
+            rel_agent = (rel_workspace / rel_folder / name).as_posix()
+            data = read_plain(agent_root, rel_agent, CASE_FILE_LIMIT)
+            if data is None:
+                raise RunError(f'Unsafe or unreadable file in source-bound workspace: {rel_agent}')
+            total += len(data)
+            if total > CASE_FILE_LIMIT:
+                raise RunError('Source-bound workspace exceeds size budget')
+            out = Path(destination) / rel_folder / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+
+
+def verify_source_bound_submission(bundle, lean_path, built):
+    """Run host-sandboxed source-bound checks (Seatbelt on macOS, Bubblewrap on Linux) on a submitted workspace."""
+    agent_root = Path(bundle) / 'agent'
+    rel_ws = _find_source_bound_workspace(agent_root)
+    if rel_ws is None:
+        return None
+    (REPO / 'tmp').mkdir(parents=True, exist_ok=True)
+    record = {'status': 'error', 'workspace': rel_ws.as_posix(), 'claims': {}, 'detail': None}
+    with tempfile.TemporaryDirectory(prefix='sb-verify-', dir=REPO / 'tmp') as temp_dir:
+        isolated = Path(temp_dir).resolve() / 'workspace'
+        isolated.mkdir()
+        try:
+            _copy_regular_tree(agent_root, rel_ws, isolated)
+            sb_audit = _skill_scripts_module('source_bound_audit')
+            sb_audit.regenerate(isolated)
+            proof_results, guard_results = sb_audit.run(
+                isolated, SimpleNamespace(lean=lean_path, command_prefix='auto'))
+            claims = {rendered.claim.id: str(guard.decision.status) for rendered, guard in guard_results}
+            record.update(status='checked', claims=claims, accepted_proofs=len(proof_results))
+            retained = Path(bundle) / 'source-bound-verification'
+            retained.mkdir(parents=True, exist_ok=True)
+            if (isolated / 'source-bound/results.md').is_file():
+                shutil.copy2(isolated / 'source-bound/results.md', retained / 'results.md')
+            checks_dir = isolated / 'tmp/source-bound-checks'
+            if checks_dir.is_dir():
+                shutil.copytree(checks_dir, retained / 'checks', dirs_exist_ok=True)
+        except Exception as exc:
+            record.update(status='error', detail=f'{type(exc).__name__}: {exc}')
+    write_json(Path(bundle) / 'source-bound-verification.json', record)
+    findings_path = Path(bundle) / 'findings.json'
+    if findings_path.is_file():
+        findings = read_json(findings_path)
+        demoted = 0
+        verified_claims = record.get('claims') or {}
+        for row in findings:
+            if row.get('formal_status') in FORMAL_CLAIMS:
+                expected = verified_claims.get(row['claim_id'])
+                if record['status'] != 'checked' or expected != row['formal_status']:
+                    row['formal_status'] = 'blocked'
+                    demoted += 1
+        if demoted:
+            write_json(findings_path, findings)
+            built['formal_claims_stripped'] = built.get('formal_claims_stripped', 0) + demoted
+        record['formal_claims_demoted'] = demoted
+        write_json(Path(bundle) / 'source-bound-verification.json', record)
+    return record
+
+
+def _inspect_interface_candidate(audit_mod, path, family):
+    code = audit_mod.lean_code(Path(path).read_text(encoding='utf-8'))
+    forbidden = (r'\b(instance|attribute|notation|infix|infixl|infixr|prefix|postfix|'
+                 r'where|section|mutual|export|import)\b|[«»]')
+    if re.search(forbidden, code):
+        raise audit_mod.AuditError('Unsupported declaration/scope/syntax registration (fidelity result-integrity contract)')
+    active, scopes, declarations, opened = False, 0, 0, 0
+    for line in code.splitlines():
+        line = line.strip()
+        if re.match(r'(namespace|end)\b', line):
+            scopes += 1
+            if line == 'namespace Candidate' and not active:
+                active = True
+            elif line == 'end Candidate' and active:
+                active = False
+            else:
+                raise audit_mod.AuditError('Use balanced, unnested namespace Candidate / end Candidate blocks')
+        if re.match(r'open\b', line):
+            opened += 1
+            if not active or line != 'open ' + family.title():
+                raise audit_mod.AuditError('Only open the selected family inside namespace Candidate')
+        for match in re.finditer(r"\b(def|abbrev|theorem|lemma|structure|class|inductive)\s+([\w.']+)", line):
+            declarations += 1
+            if not active or '.' in match[2]:
+                raise audit_mod.AuditError('Use bare declaration names inside namespace Candidate')
+    if opened != len(re.findall(r'\bopen\b', code)):
+        raise audit_mod.AuditError('Use a conventional family open declaration')
+    if active or scopes != len(re.findall(r'\b(namespace|end)\b', code)):
+        raise audit_mod.AuditError('Candidate namespaces must be conventional, balanced standalone lines')
+    if declarations != len(re.findall(r'\b(def|abbrev|theorem|lemma|structure|class|inductive)\b', code)):
+        raise audit_mod.AuditError('Candidate declarations require conventional bare names')
+
+
+def verify_interface_submission(bundle, arm, dossier_name, lean_path):
+    """Run blind host-sandboxed syntax and contract compilation checks on Candidate.lean (no answer keys read)."""
+    data = read_plain(Path(bundle) / 'agent', 'work/fidelity/Candidate.lean', SHEET_LIMIT)
+    if data is None:
+        return None
+    family = fidelity_family(dossier_name)
+    out_dir = Path(bundle) / 'interface-verification'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    candidate = out_dir / 'Candidate.lean'
+    candidate.write_bytes(data)
+    record = {'status': 'error', 'family': family, 'candidate_sha256': sha_bytes(data), 'detail': None}
+    try:
+        audit_mod = _skill_scripts_module('audit')
+        audit_mod.inspect_model(candidate)
+        _inspect_interface_candidate(audit_mod, candidate, family)
+    except Exception as exc:
+        record.update(status='rejected_filter', detail=str(exc))
+        write_json(Path(bundle) / 'interface-verification.json', record)
+        return record
+    try:
+        ns = family.title()
+        combined = (arm['interfaces'][family].decode('utf-8') + '\n' + data.decode('utf-8')
+                    + f'\ndef _contractModel : _root_.{ns}.Model := _root_.Candidate.model\n'
+                    + f'def _contractDossier : _root_.{ns}.Dossier := _root_.Candidate.dossier\n'
+                    + 'def _contractClaimIds : List String := _root_.Candidate.claimIds\n')
+        check_file = out_dir / 'ContractCheck.lean'
+        check_file.write_text(combined, encoding='utf-8')
+        runner = sandbox_lean_runner(lean_path, timeout=120)
+        res = runner(check_file)
+        (out_dir / 'ContractCheck.log').write_text(res.stdout + res.stderr, encoding='utf-8')
+        if res.returncode == 0:
+            record.update(status='compiled', seconds=round(res.seconds, 3))
+        else:
+            record.update(status='does_not_compile', exit_code=res.returncode,
+                          detail=(res.stdout + res.stderr).strip()[:500])
+    except Exception as exc:
+        record.update(status='error', detail=f'{type(exc).__name__}: {exc}')
+    write_json(Path(bundle) / 'interface-verification.json', record)
+    return record
+
+
 # ---------- One review ----------
 
 def archive_review(context, unit, record, result, home=None, listed=None):
@@ -978,6 +1235,16 @@ def archive_review(context, unit, record, result, home=None, listed=None):
     scored = result['ended'] in ('exit_0', 'timeout', 'exit_nonzero')
     sheet = read_sheet(bundle / 'agent') if scored else {'status': 'not_read', 'rows': [], 'dropped': 0}
     built = build_bundle(bundle, dossier['variants'][unit['variant']], dossier['sources'], sheet, arm['lean'])
+    formal_extra = {}
+    if scored and _real_lean_available(context.get('lean')):
+        if arm.get('source_bound'):
+            sb_check = verify_source_bound_submission(bundle, context['lean']['path'], built)
+            if sb_check is not None:
+                formal_extra['source_bound_verification'] = sb_check
+        if arm.get('fidelity_interface'):
+            iface_check = verify_interface_submission(bundle, arm, unit['dossier'], context['lean']['path'])
+            if iface_check is not None:
+                formal_extra['interface_verification'] = iface_check
     changed = []
     for relative, digest in sorted(record['case_files'].items()):
         data = read_plain(bundle / 'agent', relative, CASE_FILE_LIMIT)
@@ -990,7 +1257,8 @@ def archive_review(context, unit, record, result, home=None, listed=None):
              'seconds': result.get('seconds'), 'detail': result.get('detail'), 'sheet': sheet['status'],
              'sheet_rows': len(sheet['rows']), 'sheet_rows_dropped': sheet['dropped'],
              'suspect': not valid and result['ended'] in ('exit_nonzero', 'launch_error'),
-             'supplied_files_changed': changed, 'login_files_changed': login_changed, 'finished_at': now(), **built}
+             'supplied_files_changed': changed, 'login_files_changed': login_changed, 'finished_at': now(),
+             **built, **formal_extra}
     write_json(bundle / 'run.json', final)
     write_json(Path(context['out']) / 'units' / (unit['id'] + '.json'), final)
     return final
@@ -1616,8 +1884,11 @@ def run_probe(context):
 
 def build_context(args, need_ala):
     python = toolchain_python()       # None with a system interpreter: then nothing about Python changes
-    arms = load_arms(args.arms_file, python)
     arm_ids = [name for name in args.arms.split(',') if name]
+    arms_file = args.arms_file
+    if arms_file == HERE / 'arms.json' and any(name in {'skill-lean-interface', 'skill-lean-source-bound'} for name in arm_ids):
+        arms_file = HERE / 'arms-fidelity.json'
+    arms = load_arms(arms_file, python)
     for name in arm_ids:
         if name not in arms:
             raise RunError(f'Unknown arm "{name}". Available: {", ".join(arms)}')

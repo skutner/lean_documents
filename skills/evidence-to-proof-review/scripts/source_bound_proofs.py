@@ -33,7 +33,9 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 import time
 from typing import Callable, Mapping
 
@@ -42,6 +44,176 @@ import source_bound_contract as c
 
 _ENGINE: ContextVar['ProofEngine | None'] = ContextVar('source_bound_engine', default=None)
 _ALLOWED_AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
+SEATBELT = '/usr/bin/sandbox-exec'
+_SEATBELT_SYSTEM_ROOTS = (
+    '/usr/bin', '/usr/lib', '/usr/share', '/bin',
+    '/System', '/private/etc', '/private/var/db/timezone',
+)
+_SEATBELT_BASE = """(version 1)
+(deny default)
+(deny network*)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-regex #"^kern\\\\.proc"))
+(allow file-read* file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-read-data file-read-metadata (literal "/"))
+(allow file-read-metadata (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private"))
+"""
+_SEATBELT_PARAM = re.compile(r'^-D([A-Z][A-Z0-9_]*)=(/.+)$')
+
+
+def _clean_real_path(value: str | Path, *, create_dir: bool = False) -> Path:
+    path = Path(value)
+    if create_dir:
+        path.mkdir(parents=True, exist_ok=True)
+    resolved = path.resolve(strict=True)
+    text = str(resolved)
+    if not resolved.is_absolute() or '\0' in text or text == '/':
+        raise c.ContractError(f'Unsafe sandbox path parameter: {value}')
+    return resolved
+
+
+def seatbelt_prefix(lean: str | Path, *, read_roots: tuple[str | Path, ...] = (),
+                    scratch_dir: str | Path, seatbelt: str = SEATBELT) -> tuple[str, ...]:
+    """Build a parameterized no-network macOS Seatbelt command prefix for Lean."""
+    if seatbelt != SEATBELT:
+        raise c.ContractError(f'macOS Seatbelt launcher must be {SEATBELT}')
+    lean_real = _clean_real_path(lean)
+    toolchain = _clean_real_path(lean_real.parent.parent)
+    scratch = _clean_real_path(scratch_dir, create_dir=True)
+    reads = sorted({_clean_real_path(r) for r in read_roots}, key=lambda p: (len(str(p)), str(p)))
+    for protected in (toolchain, *reads):
+        if protected == scratch or protected.is_relative_to(scratch):
+            raise c.ContractError('Seatbelt scratch directory cannot equal or contain read-only roots')
+    sys_roots = [str(Path(r).resolve()) for r in _SEATBELT_SYSTEM_ROOTS if os.path.exists(r)]
+    lines = [_SEATBELT_BASE.rstrip()]
+    params = []
+    for idx, root in enumerate(sys_roots):
+        key = f'SYS_{idx}'
+        params.append(f'-D{key}={root}')
+        lines.append(f'(allow file-read* process-exec* (subpath (param "{key}")))')
+    ancestors = set()
+    for item in (toolchain, scratch, *reads, *(Path(r) for r in sys_roots)):
+        cur = item.parent
+        while str(cur) != '/':
+            ancestors.add(str(cur))
+            cur = cur.parent
+    for idx, anc in enumerate(sorted(ancestors)):
+        key = f'PARENT_{idx}'
+        params.append(f'-D{key}={anc}')
+        lines.append(f'(allow file-read-metadata (literal (param "{key}")))')
+    params.append(f'-DTOOLCHAIN={toolchain}')
+    lines.append('(allow file-read* process-exec* (subpath (param "TOOLCHAIN")))')
+    lines.append('(deny file-write* (subpath (param "TOOLCHAIN")))')
+    for idx, root in enumerate(reads):
+        key = f'READ_{idx}'
+        params.append(f'-D{key}={root}')
+        lines.append(f'(allow file-read* (subpath (param "{key}")))')
+        lines.append(f'(deny file-write* (subpath (param "{key}")))')
+    params.append(f'-DSCRATCH={scratch}')
+    lines.append('(allow file-read* file-write* (subpath (param "SCRATCH")))')
+    lines.append('(deny file-write-unlink (literal (param "SCRATCH")))')
+    lines.append('(deny file-write-unlink (literal (param "TOOLCHAIN")))')
+    for idx in range(len(reads)):
+        lines.append(f'(deny file-write-unlink (literal (param "READ_{idx}")))')
+    return (seatbelt, '-p', '\n'.join(lines) + '\n', *params)
+
+
+def seatbelt_sandbox(lean: str | Path, *, read_roots: tuple[str | Path, ...] = (),
+                     scratch_dir: str | Path, seatbelt: str = SEATBELT) -> tuple[str, ...]:
+    lean_real = _clean_real_path(lean)
+    return (*seatbelt_prefix(lean_real, read_roots=read_roots, scratch_dir=scratch_dir, seatbelt=seatbelt),
+            str(lean_real))
+
+
+def bwrap_prefix(*, scratch_dir: str | Path | None = None, bwrap: str | None = None) -> tuple[str, ...]:
+    launcher = bwrap or shutil.which('bwrap')
+    if not launcher:
+        raise c.ContractError('Bubblewrap (bwrap) is not available on PATH')
+    extra: tuple[str, ...] = ()
+    if scratch_dir is not None:
+        scratch = _clean_real_path(scratch_dir, create_dir=True)
+        extra = ('--bind', str(scratch), str(scratch))
+    return (launcher, '--unshare-net', '--die-with-parent', '--ro-bind', '/', '/',
+            '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', *extra, '--')
+
+
+def bwrap_sandbox(lean: str | Path, *, scratch_dir: str | Path | None = None,
+                  bwrap: str | None = None) -> tuple[str, ...]:
+    lean_real = _clean_real_path(lean)
+    return (*bwrap_prefix(scratch_dir=scratch_dir, bwrap=bwrap), str(lean_real))
+
+
+def default_sandbox(lean: str | Path, *, read_roots: tuple[str | Path, ...] = (),
+                    scratch_dir: str | Path, platform: str | None = None,
+                    which=shutil.which, seatbelt: str = SEATBELT) -> tuple[str, ...]:
+    plat = sys.platform if platform is None else platform
+    if plat.startswith('linux'):
+        launcher = which('bwrap')
+        return bwrap_sandbox(lean, scratch_dir=scratch_dir, bwrap=launcher) if launcher else ()
+    if plat == 'darwin':
+        if os.path.isfile(seatbelt) and os.access(seatbelt, os.X_OK):
+            return seatbelt_sandbox(lean, read_roots=read_roots, scratch_dir=scratch_dir, seatbelt=seatbelt)
+        return ()
+    return ()
+
+
+def _seatbelt_params(sandbox_command: tuple[str, ...]) -> dict[str, str] | None:
+    if len(sandbox_command) < 4 or sandbox_command[0] != SEATBELT or sandbox_command[1] != '-p':
+        return None
+    parsed: dict[str, str] = {}
+    for arg in sandbox_command[3:-1]:
+        match = _SEATBELT_PARAM.match(arg)
+        if not match or '\0' in arg:
+            return None
+        key, raw = match.groups()
+        norm = os.path.normpath(raw)
+        if norm != raw or raw == '/' or key in parsed:
+            return None
+        parsed[key] = raw
+    return parsed if 'SCRATCH' in parsed and 'TOOLCHAIN' in parsed else None
+
+
+def is_reviewed_sandbox(sandbox_command: tuple[str, ...], *, attempt: Path | None = None) -> bool:
+    """Check whether sandbox_command is a reviewed no-network Bubblewrap or Seatbelt command."""
+    if not sandbox_command or len(sandbox_command) < 2:
+        return False
+    first = sandbox_command[0]
+    if Path(first).name == 'bwrap':
+        return (('--unshare-net' in sandbox_command or '--unshare-all' in sandbox_command)
+                and '--share-net' not in sandbox_command)
+    params = _seatbelt_params(sandbox_command)
+    if params is None:
+        return False
+    profile = sandbox_command[2]
+    if (not profile.startswith('(version 1)')
+            or '(deny default)' not in profile
+            or '(deny network*)' not in profile
+            or '(allow default)' in profile
+            or '(allow network' in profile):
+        return False
+    for line in profile.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('(allow ') and 'file-write' in stripped:
+            allowed_dev = (stripped == '(allow file-read* file-write* (literal "/dev/null") '
+                           '(literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))')
+            allowed_scratch = stripped in (
+                '(allow file-read* file-write* (subpath (param "SCRATCH")))',
+                '(allow file-write* (subpath (param "SCRATCH")))',
+            )
+            if not (allowed_dev or allowed_scratch):
+                return False
+    scratch = Path(params['SCRATCH'])
+    protected = [Path(v) for k, v in params.items() if k == 'TOOLCHAIN' or k.startswith('READ_')]
+    if attempt is not None:
+        protected.append(attempt.resolve())
+    for root in protected:
+        if root == scratch or root.is_relative_to(scratch):
+            return False
+    return True
 
 
 def _hash(data: str | bytes) -> str:
@@ -342,15 +514,15 @@ class ProofEngine:
             f'- {module}: baseline.lean' for module in c.MODULE_ORDER) + '\n')
         if c.GuardFlag.ROOT_TRUE in flags:
             return self._result(flags, False, rendered, leaves, logs, None, mapping)
-        sandbox_ok = bool(sandbox_command and Path(sandbox_command[0]).name == 'bwrap'
-            and ('--unshare-net' in sandbox_command or '--unshare-all' in sandbox_command)
-            and '--share-net' not in sandbox_command)
+        sandbox_ok = is_reviewed_sandbox(sandbox_command, attempt=attempt)
         if not sandbox_ok:
             flags.update((c.GuardFlag.INCOMPLETE, c.GuardFlag.BASELINE_FAILED))
             note = attempt / 'sandbox.md'
-            _write_once(note, '# Execution blocked\n\nA reviewed no-network Bubblewrap command is required.\n')
+            _write_once(note, '# Execution blocked\n\nA reviewed no-network sandbox command (Bubblewrap on Linux or Seatbelt on macOS) is required.\n')
             logs.append(str(note))
             return self._result(flags, False, rendered, leaves, logs, None, mapping)
+        seatbelt_params = _seatbelt_params(sandbox_command)
+        seatbelt_scratch = Path(seatbelt_params['SCRATCH']) if seatbelt_params else None
         started = time.monotonic()
         spent = 0.0
         # Each reserved process slot is immutable, including interrupted slots.
@@ -394,13 +566,16 @@ class ProofEngine:
             if timeout <= 0:
                 return None
             _write_once(pending, repr(dict(unit_hash=_hash(source), reserved_seconds=timeout)) + '\n')
-            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(attempt),
-                   'LEAN_PATH': '', 'LANG': 'C.UTF-8'}
+            run_cwd = seatbelt_scratch if seatbelt_scratch is not None else attempt
+            if seatbelt_scratch is not None:
+                seatbelt_scratch.mkdir(parents=True, exist_ok=True)
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(run_cwd),
+                   'TMPDIR': str(run_cwd), 'LEAN_PATH': '', 'LANG': 'C.UTF-8'}
             command = (*sandbox_command, str(unit_path))
             begin = time.monotonic()
             code, output = None, ''
             try:
-                result = subprocess.run(command, cwd=attempt, env=env, capture_output=True,
+                result = subprocess.run(command, cwd=run_cwd, env=env, capture_output=True,
                                         text=True, timeout=timeout, check=False)
                 code, output = result.returncode, result.stdout + '\n' + result.stderr
             except subprocess.TimeoutExpired as exc:

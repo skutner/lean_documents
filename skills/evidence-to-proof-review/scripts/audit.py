@@ -340,11 +340,16 @@ def lean_code(text, *, reject_comments=False, mask_strings=True):
     """Mask literal/comment contents while preserving positions and newlines.
 
     This lexical gate is defense in depth for reviewed source, not a Lean parser.
-    Interpolated strings are rejected because their embedded terms need parsing.
+    Interpolated strings, guillemet-escaped identifiers, and glued/ambiguous
+    comment or literal openers are rejected so Lean's lexer cannot diverge.
     """
+    if '«' in text or '»' in text:
+        raise AuditError('Guillemet-escaped Lean identifiers are not permitted')
     out, i, depth = [], 0, 0
     def masked(value):
         return ''.join('\n' if c == '\n' else ' ' for c in value)
+    def opener_ok(at):
+        return at == 0 or text[at - 1] in ' \t\r\n([{,⟨'
     while i < len(text):
         if depth:
             if text.startswith('/-', i):
@@ -357,17 +362,22 @@ def lean_code(text, *, reject_comments=False, mask_strings=True):
         if text.startswith('/-', i) or text.startswith('--', i):
             if reject_comments:
                 raise AuditError('Target must be a single proposition without commands/comments')
+            if i and text[i - 1] not in ' \t\r\n':
+                raise AuditError('Ambiguous glued Lean comment opener')
             if text.startswith('/-', i):
-                depth = 1; out.append('  '); i += 2
+                width = 3 if text[i + 2:i + 3] in ('-', '!') else 2
+                depth = 1; out.append(' ' * width); i += width
             else:
                 end = text.find('\n', i)
                 if end < 0: end = len(text)
                 out.append(masked(text[i:end])); i = end
             continue
-        raw = re.match(r'r(#+)?"', text[i:]) if i == 0 or not (text[i-1].isalnum() or text[i-1] in "_'") else None
+        raw = re.match(r'r(#*)"', text[i:]) if text[i] == 'r' and (i == 0 or not (text[i-1].isalnum() or text[i-1] in "_'!?.")) else None
         if text[i] == '"' or raw:
             if i and text[i-1] == '!':
                 raise AuditError('Interpolated Lean strings require unsupported embedded-term inspection')
+            if not opener_ok(i):
+                raise AuditError('Ambiguous Lean string opener')
             start = i
             if raw:
                 closing = '"' + (raw.group(1) or '')
@@ -381,11 +391,18 @@ def lean_code(text, *, reject_comments=False, mask_strings=True):
                 if i >= len(text): raise AuditError('Unclosed Lean string')
                 i += 1
             value = text[start:i]
+            if '{' in value and re.search(r'!\s*$', text[:start]):
+                raise AuditError('Interpolated Lean strings require unsupported embedded-term inspection')
             out.append(masked(value) if mask_strings else value)
             continue
         # Apostrophes may also occur in identifiers; only mask complete character literals.
-        char = re.match(r"'(?:\\(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|.)|[^'\\\n])'", text[i:]) if text[i] == "'" else None
-        if char and (i == 0 or not (text[i-1].isalnum() or text[i-1] in "_'")):
+        if text[i] == "'":
+            if i and (text[i - 1].isalnum() or text[i - 1] in "_'!?"):
+                out.append(text[i]); i += 1
+                continue
+            char = re.match(r"'(?:\\(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|.)|[^'\\\n])'", text[i:])
+            if not opener_ok(i) or not char:
+                raise AuditError('Ambiguous Lean character literal or apostrophe')
             value = char.group(); out.append(masked(value) if mask_strings else value); i += len(value)
             continue
         out.append(text[i]); i += 1
@@ -399,7 +416,13 @@ def strip_comments(text):
 
 def inspect_model(path, local_modules=()):
     source = lean_code(path.read_text(encoding='utf-8'))
-    forbidden = r'\b(sorry|admit|axiom|axioms|native_decide|unsafe|meta|run_tac|elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|implemented_by|extern|opaque)\b|#|\bset_option\b'
+    forbidden = (
+        r'\b(sorry|admit|axiom|axioms|native_decide|native|unsafe|meta|run_tac|run_cmd|run_elab|run_meta|'
+        r'elab|elab_rules|macro|macro_rules|syntax|declare_syntax_cat|simproc|dsimproc|'
+        r'initialize|builtin_initialize|implemented_by|extern|opaque|attribute|'
+        r'reduceBool|reduceNat|ofReduceBool|ofReduceNat|trustCompiler)\b|'
+        r'@\s*\[|\+\s*native\b|#|\bset_option\b'
+    )
     if re.search(forbidden, source):
         raise AuditError(f'Forbidden or unauditable Lean construct in {path.name}')
     # A Lean import command takes one module identifier; comments and whitespace

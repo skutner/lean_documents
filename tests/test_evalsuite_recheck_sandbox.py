@@ -378,7 +378,7 @@ class StrictAdmissionTests(unittest.TestCase):
             'def p := { x : Int //- c -/ }\ninstance : OfNat Nat 7 := ⟨8⟩\n-/ }\n': 'comment_opener',
             'theorem t (x : Int) : True \\/-x = x := Or.inl trivial\n#eval 1\n': 'comment_opener',
             'def f : IO Unit := do\n  let z <--1\n  pure ()\nset_option maxHeartbeats 0\n': 'comment_opener',
-            '/--/ " -/\n@[term_elab x] def y := 1\n-- "\n': 'mask_divergence',
+            '/--/ " -/\n@[term_elab x] def y := 1\n-- "\n': 'attribute',
             'def q := 1--x\n': 'comment_opener',
             'instance (priority := high) : Inhabited Nat := ⟨7⟩\n': 'instance',
             'instance : ToString Nat := ⟨fun _ => "five"⟩\n': 'instance',
@@ -397,15 +397,19 @@ class StrictAdmissionTests(unittest.TestCase):
         for text, category in cases.items():
             with self.subTest(text=text):
                 self.assertIn(category, self.categories('import Std\n' + text))
-        # The verifier's observation: these pass the unchanged product filter.
-        for text in ('@[term_elab Lean.Parser.Term.paren] def a : Nat := 1\n', '@[init] def a : IO Unit := pure ()\n',
-                     '@[tactic Lean.Parser.Tactic.done] def a : Nat := 1\n', '@[app_unexpander Nat.succ] def a : Nat := 1\n',
-                     '@[command_elab Lean.Parser.Command.open] def a : Nat := 1\n', 'notation "tw" => 2\n',
-                     'infixl:65 " +++ " => Nat.add\n', 'run_cmd pure ()\n', 'instance : OfNat Nat 7 := ⟨8⟩\n',
-                     'theorem t : 2 = 2 := by decide +native\n', 'theorem t : Lean.reduceBool true = true := rfl\n'):
+        # Constructs outside the product filter's scope remain caught by strict_findings;
+        # the hardened product filter now rejects attributes, +native, run_cmd, and reduceBool directly.
+        for text in ('notation "tw" => 2\n', 'infixl:65 " +++ " => Nat.add\n',
+                     'instance : OfNat Nat 7 := ⟨8⟩\n'):
             with self.subTest(product=text):
                 self.assertTrue(self.product_admits('import Std\n' + text))
-        self.assertTrue(self.product_admits(TERM_ELAB))
+        for text in ('@[term_elab Lean.Parser.Term.paren] def a : Nat := 1\n', '@[init] def a : IO Unit := pure ()\n',
+                     '@[tactic Lean.Parser.Tactic.done] def a : Nat := 1\n', '@[app_unexpander Nat.succ] def a : Nat := 1\n',
+                     '@[command_elab Lean.Parser.Command.open] def a : Nat := 1\n', 'run_cmd pure ()\n',
+                     'theorem t : 2 = 2 := by decide +native\n', 'theorem t : Lean.reduceBool true = true := rfl\n'):
+            with self.subTest(hardened=text):
+                self.assertFalse(self.product_admits('import Std\n' + text))
+        self.assertFalse(self.product_admits(TERM_ELAB))
 
     def test_overlap_comments_strings_and_identifiers_do_not_trigger(self):
         admitted = [
@@ -462,33 +466,50 @@ class StrictAdmissionTests(unittest.TestCase):
                     gate=str(gate or self.root / 'missing-gate.json'), run_dir=str(self.root / str(uuid.uuid4())),
                     sources=[dict(module=m, path=str(p), sha256=s.file_hash(p)) for m, p in files], proofs=[])
 
-    def test_term_elab_refused_in_production_with_zero_lean(self):
+    def test_term_elab_and_strict_only_construct_refused_in_production_with_zero_lean(self):
         path = self.root / 'TermElab.lean'; path.write_text(TERM_ELAB)
+        strict_only = self.root / 'Notation.lean'; strict_only.write_text('import Std\nnotation "tw" => 2\ntheorem safe : True := True.intro\n')
         helper = self.root / 'Helper.lean'; helper.write_text('import Std\ntheorem helper : True := True.intro\n')
         for files in ([('Fixture', path)], [('Helper', helper), ('Fixture', path)]):
             with self.subTest(modules=len(files)), mock.patch.object(s.subprocess, 'Popen', side_effect=AssertionError('Lean was launched')), \
                  mock.patch.object(s, 'check_gate', side_effect=AssertionError('gate reached')):
                 job = self.job(files)
                 result = s.run_job(job)
-                self.assertEqual((result['outcome'], result['reason']), ('filter_rejected', 'strict_rejection'), result)
-                self.assertIn('attribute', result['detail'])
+                self.assertEqual((result['outcome'], result['reason']), ('filter_rejected', 'lexical_rejection'), result)
                 self.assertEqual(result['lean_subprocesses'], 0)
                 self.assertEqual(result['argv'], [])
                 self.assertFalse((Path(job['run_dir']) / 'job.json').exists())
-                self.assertEqual(json.loads((Path(job['run_dir']) / 'result.json').read_text())['reason'], 'strict_rejection')
+                self.assertEqual(json.loads((Path(job['run_dir']) / 'result.json').read_text())['reason'], 'lexical_rejection')
+        with mock.patch.object(s.subprocess, 'Popen', side_effect=AssertionError('Lean was launched')), \
+             mock.patch.object(s, 'check_gate', side_effect=AssertionError('gate reached')):
+            job = self.job([('Fixture', strict_only)])
+            result = s.run_job(job)
+            self.assertEqual((result['outcome'], result['reason']), ('filter_rejected', 'strict_rejection'), result)
+            self.assertIn('notation', result['detail'])
+            self.assertEqual(result['lean_subprocesses'], 0)
         self.assertIn('strict_rejection', s.REASONS)
 
-    def test_r1_r2_forms_pass_product_filter_but_are_refused_with_zero_lean(self):
-        forms = {
+    def test_r1_r2_forms_are_refused_with_zero_lean(self):
+        hardened_lexical = {
             'subtype': 'import Std\ndef p := { x : Int //- x = 0 }\ninstance : OfNat Nat 7 := ⟨8⟩\ndef q : Int := -/ 1\ntheorem safe : True := trivial\n',
             'or': 'import Std\ntheorem t (x : Int) : True \\/-x = x\n@[term_elab Lean.Parser.Term.paren] def e : Nat := 1\n-/ := Or.inl trivial\ntheorem safe : True := trivial\n',
             'arrow': 'import Std\ndef f : Nat := Id.run do\n  let z <--1 + (set_option maxRecDepth 1 in notation "seven" => 7)\n  z\ntheorem safe : True := trivial\n',
             'doc': 'import Std\n/--/ " -/\n@[term_elab Lean.Parser.Term.paren] def y : Nat := 1\n-- "\ntheorem safe : True := trivial\n',
+        }
+        strict_only = {
             'priority': 'import Std\ninstance (priority := high) : Inhabited Nat := ⟨7⟩\ntheorem safe : True := trivial\n',
             'tostring': 'import Std\ninstance : ToString Nat := ⟨fun _ => "five"⟩\ntheorem safe : True := trivial\n',
             'deriving': 'import Std\nderiving instance Ord for Int\ntheorem safe : True := trivial\n',
         }
-        for name, text in forms.items():
+        for name, text in hardened_lexical.items():
+            path = self.root / (name + '.lean'); path.write_text(text)
+            with self.subTest(form=name):
+                self.assertFalse(self.product_admits(text), name)
+                with mock.patch.object(s.subprocess, 'Popen', side_effect=AssertionError('Lean was launched')):
+                    result = s.run_job(self.job([('Fixture', path)]))
+                self.assertEqual((result['outcome'], result['reason'], result['lean_subprocesses']),
+                                 ('filter_rejected', 'lexical_rejection', 0), result)
+        for name, text in strict_only.items():
             path = self.root / (name + '.lean'); path.write_text(text)
             with self.subTest(form=name):
                 self.assertTrue(self.product_admits(text), name)
@@ -498,20 +519,21 @@ class StrictAdmissionTests(unittest.TestCase):
                                  ('filter_rejected', 'strict_rejection', 0), result)
 
     def test_interpolated_strings_refused_without_enumerating_macros(self):
-        hiding = {
-            # The verifier's a07 shape: a space after s! defeats the product's `!"` check.
-            'a07': 'import Std\ndef leak : String := s! "{(by native_decide : 2 + 2 = 4)}"\ntheorem safe : True := trivial\n',
-            'dbg_trace': 'import Std\ndef t : Nat := dbg_trace "{(List.range 3).length}"; 0\ntheorem safe : True := trivial\n',
-        }
-        for name, text in hiding.items():
-            path = self.root / (name + '.lean'); path.write_text(text)
-            with self.subTest(form=name):
-                self.assertTrue(self.product_admits(text))
-                self.assertEqual(self.categories(text), {'interpolation'})
-                with mock.patch.object(s.subprocess, 'Popen', side_effect=AssertionError('Lean was launched')):
-                    result = s.run_job(self.job([('Fixture', path)]))
-                self.assertEqual((result['outcome'], result['reason'], result['lean_subprocesses']),
-                                 ('filter_rejected', 'strict_rejection', 0), result)
+        # s! with whitespace is now rejected by the hardened product filter; dbg_trace without ! is caught by strict_findings.
+        a07 = 'import Std\ndef leak : String := s! "{(by native_decide : 2 + 2 = 4)}"\ntheorem safe : True := trivial\n'
+        a07_path = self.root / 'a07.lean'; a07_path.write_text(a07)
+        self.assertFalse(self.product_admits(a07))
+        self.assertTrue(s.strict_findings(a07))
+        with mock.patch.object(s.subprocess, 'Popen', side_effect=AssertionError('Lean was launched')):
+            self.assertEqual(s.run_job(self.job([('Fixture', a07_path)]))['reason'], 'lexical_rejection')
+        dbg = 'import Std\ndef t : Nat := dbg_trace "{(List.range 3).length}"; 0\ntheorem safe : True := trivial\n'
+        dbg_path = self.root / 'dbg_trace.lean'; dbg_path.write_text(dbg)
+        self.assertTrue(self.product_admits(dbg))
+        self.assertEqual(self.categories(dbg), {'interpolation'})
+        with mock.patch.object(s.subprocess, 'Popen', side_effect=AssertionError('Lean was launched')):
+            result = s.run_job(self.job([('Fixture', dbg_path)]))
+        self.assertEqual((result['outcome'], result['reason'], result['lean_subprocesses']),
+                         ('filter_rejected', 'strict_rejection', 0), result)
         # Without the space the product filter already refuses it (and strict would too).
         glued = 'import Std\ndef x : Nat := 1\ndef m : String := s!"a{x}b"\ntheorem safe : True := trivial\n'
         path = self.root / 'glued.lean'; path.write_text(glued)
@@ -1033,8 +1055,9 @@ class SandboxIntegrationTests(unittest.TestCase):
         self.assertEqual((result['outcome'], result['probe_outcome'], result['lean_subprocesses']), (s.PROBE_OUTCOME, 'not_run', 0), result)
         self.assertIn('not listed', result['detail'])
 
-    def test_strict_term_elab_refused_on_apparatus(self):
-        path = self.root / ('strict-' + str(uuid.uuid4()) + '.lean'); path.write_text(TERM_ELAB)
+    def test_strict_notation_refused_on_apparatus(self):
+        path = self.root / ('strict-' + str(uuid.uuid4()) + '.lean')
+        path.write_text('import Std\nnotation "tw" => 2\ntheorem safe : True := True.intro\n')
         job = dict(schema_version=1, runtime=str(self.runtime), runtime_hash=self.digest, gate=str(self.root / 'no-receipt.json'),
                    run_dir=str(self.root / ('strict-' + str(uuid.uuid4()))), proofs=[],
                    sources=[dict(module='Fixture', path=str(path), sha256=s.file_hash(path))])

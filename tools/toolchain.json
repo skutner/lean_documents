@@ -1,44 +1,44 @@
 {
   "schema": 1,
-  "provenance": "UNVERIFIED. Asset names and URLs were written from memory when this file was created. No release listing was fetched and no digest was computed. Every sha256 is null on purpose: tools/setup-toolchain.mjs refuses to download an asset whose pin is null. The pins are added in a later step that fetches the release digests (and confirms the asset names) with the user's approval.",
+  "provenance": "Verified against the GitHub release APIs for leanprover/lean4 v4.24.0 and astral-sh/python-build-standalone release 20261201 (CPython 3.12.16), with archive SHA-256 digests and top-level folders checked against downloaded release assets.",
   "lean": {
     "version": "4.24.0",
-    "provenance": "UNVERIFIED (from memory): leanprover/lean4 release v4.24.0. To confirm against the release asset list and the digest field of each asset in the GitHub release API.",
+    "provenance": "Verified against https://api.github.com/repos/leanprover/lean4/releases/tags/v4.24.0 (commit 797c613eb9b6d4ec95db23e3e00af9ac6657f24b).",
     "platforms": {
       "linux-x64": {
         "asset": "lean-4.24.0-linux.tar.zst",
         "url": "https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux.tar.zst",
         "folder": "lean-4.24.0-linux",
         "topLevel": "lean-4.24.0-linux",
-        "sha256": null
+        "sha256": "b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec"
       },
       "linux-arm64": {
         "asset": "lean-4.24.0-linux_aarch64.tar.zst",
         "url": "https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux_aarch64.tar.zst",
         "folder": "lean-4.24.0-linux_aarch64",
         "topLevel": "lean-4.24.0-linux_aarch64",
-        "sha256": null
+        "sha256": "237f8ef43fb40d16681871fb04b2c56f023afc02a5a3877831d35dd493823c23"
       },
       "darwin-x64": {
         "asset": "lean-4.24.0-darwin.tar.zst",
         "url": "https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-darwin.tar.zst",
         "folder": "lean-4.24.0-darwin",
         "topLevel": "lean-4.24.0-darwin",
-        "sha256": null
+        "sha256": "a5ef0fb0e14645eaa0e60bc6ba39a07e7deeeec73dc93ce7195b837eb9de2c9f"
       },
       "darwin-arm64": {
         "asset": "lean-4.24.0-darwin_aarch64.tar.zst",
         "url": "https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-darwin_aarch64.tar.zst",
         "folder": "lean-4.24.0-darwin_aarch64",
         "topLevel": "lean-4.24.0-darwin_aarch64",
-        "sha256": null
+        "sha256": "17ee554702c199fc03f37b1c3708245671c93f5d932dcff55a03fa6cdb5e5adf"
       }
     }
   },
   "python": {
-    "version": "3.12.<PATCH>",
+    "version": "3.12.16",
     "minimum": [3, 12],
-    "provenance": "UNVERIFIED and NOT PINNED: astral-sh/python-build-standalone install_only builds. The patch version and the release date are placeholders (<PATCH>, <RELEASE>), so tools/setup-toolchain.mjs rejects every Python asset until they are replaced. The archive's top-level folder (topLevel) is believed to be python, from memory.",
+    "provenance": "Verified against https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/20261201 (CPython 3.12.16 install_only builds; top-level folder confirmed to be python).",
     "systemLocations": {
       "linux": [
         "/usr/bin/python3",
@@ -53,32 +53,32 @@
     },
     "platforms": {
       "linux-x64": {
-        "asset": "cpython-3.12.<PATCH>+<RELEASE>-x86_64-unknown-linux-gnu-install_only.tar.gz",
-        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/<RELEASE>/cpython-3.12.<PATCH>+<RELEASE>-x86_64-unknown-linux-gnu-install_only.tar.gz",
-        "folder": "python-3.12.<PATCH>-linux-x64",
+        "asset": "cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "folder": "python-3.12.16-linux-x64",
         "topLevel": "python",
-        "sha256": null
+        "sha256": "ed82eead6b80ced86c75b6c7ecaa204e2dc4cb5b780eea0475f68414595afe55"
       },
       "linux-arm64": {
-        "asset": "cpython-3.12.<PATCH>+<RELEASE>-aarch64-unknown-linux-gnu-install_only.tar.gz",
-        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/<RELEASE>/cpython-3.12.<PATCH>+<RELEASE>-aarch64-unknown-linux-gnu-install_only.tar.gz",
-        "folder": "python-3.12.<PATCH>-linux-arm64",
+        "asset": "cpython-3.12.16+20261201-aarch64-unknown-linux-gnu-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16+20261201-aarch64-unknown-linux-gnu-install_only.tar.gz",
+        "folder": "python-3.12.16-linux-arm64",
         "topLevel": "python",
-        "sha256": null
+        "sha256": "e1ce94941e27f99e4cdbabdfe5e82d05a35b76afbae977b8531d4afcd35b2566"
       },
       "darwin-x64": {
-        "asset": "cpython-3.12.<PATCH>+<RELEASE>-x86_64-apple-darwin-install_only.tar.gz",
-        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/<RELEASE>/cpython-3.12.<PATCH>+<RELEASE>-x86_64-apple-darwin-install_only.tar.gz",
-        "folder": "python-3.12.<PATCH>-darwin-x64",
+        "asset": "cpython-3.12.16+20261201-x86_64-apple-darwin-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16+20261201-x86_64-apple-darwin-install_only.tar.gz",
+        "folder": "python-3.12.16-darwin-x64",
         "topLevel": "python",
-        "sha256": null
+        "sha256": "5f511089f588c511ed3c26bbbc1de5047dcbead229d2a715160f4dd159c0180e"
       },
       "darwin-arm64": {
-        "asset": "cpython-3.12.<PATCH>+<RELEASE>-aarch64-apple-darwin-install_only.tar.gz",
-        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/<RELEASE>/cpython-3.12.<PATCH>+<RELEASE>-aarch64-apple-darwin-install_only.tar.gz",
-        "folder": "python-3.12.<PATCH>-darwin-arm64",
+        "asset": "cpython-3.12.16+20261201-aarch64-apple-darwin-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16+20261201-aarch64-apple-darwin-install_only.tar.gz",
+        "folder": "python-3.12.16-darwin-arm64",
         "topLevel": "python",
-        "sha256": null
+        "sha256": "0e261d16dc690890b864c7e4895dd353b2b90d53177822ad3c16c5949e1417c2"
       }
     }
   }

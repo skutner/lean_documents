@@ -34,7 +34,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from evalsuite import (fidelity_approvals, fidelity_casework, fidelity_deadlines, fidelity_ledger,
                        fidelity_packet, fidelity_procurement)
-from evalsuite.fidelity import FidelityError, run_checked
+from evalsuite.fidelity import FidelityError, LeanResult, run_checked
+from evalsuite import run_blind as _run_blind
 
 FAMILIES = {'approvals': fidelity_approvals, 'ledger': fidelity_ledger,
             'deadlines': fidelity_deadlines, 'packet': fidelity_packet,
@@ -50,6 +51,28 @@ def require_sandbox(runner):
     if not callable(runner) or getattr(runner, 'sandboxed', False) is not True:
         raise FidelityError('Refusing agent-written Lean: runner must declare sandboxed = True; '
                             'trusted_lean_runner is for authored fixtures only')
+
+
+def sandbox_lean_runner(executable=None, *, timeout=180):
+    """Sandboxed no-network Lean runner (Bubblewrap on Linux, Seatbelt on macOS) for scoring Candidate.lean."""
+    delegate = _run_blind.sandbox_lean_runner(executable, timeout=timeout)
+
+    def run(path: Path) -> LeanResult:
+        try:
+            res = delegate(path)
+        except Exception as exc:
+            raise FidelityError(f'Sandboxed Lean execution failed: {exc}') from exc
+        return LeanResult(res.returncode, res.stdout, res.stderr, res.seconds)
+
+    run.sandboxed = True
+    return run
+
+
+def default_sandbox_lean_runner(path: Path) -> LeanResult:
+    return sandbox_lean_runner()(path)
+
+
+default_sandbox_lean_runner.sandboxed = True
 
 
 def dump(path, data):
@@ -463,13 +486,19 @@ def main(argv=None):
     parser.add_argument('--campaign', type=Path, required=True)
     parser.add_argument('--keys', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True, help='New evaluator-only output directory')
-    parser.add_argument('--runner', required=True, help='Trusted Python module:callable declaring sandboxed=True')
+    parser.add_argument('--runner', help='Trusted Python module:callable declaring sandboxed=True (default with --lean: built-in Seatbelt/Bubblewrap runner)')
+    parser.add_argument('--lean', type=Path, help='Lean 4.24.0 executable for the built-in Seatbelt/Bubblewrap sandboxed runner')
     parser.add_argument('--arms', default=ARM)
     parser.add_argument('--prove', action='store_true', help='Request bounded rule agreement proof where supported')
     args = parser.parse_args(argv)
     try:
-        module, name = args.runner.split(':', 1)
-        runner = getattr(importlib.import_module(module), name)
+        if args.runner:
+            module, name = args.runner.split(':', 1)
+            runner = getattr(importlib.import_module(module), name)
+        elif args.lean:
+            runner = sandbox_lean_runner(args.lean)
+        else:
+            raise FidelityError('Pass --runner module:callable or --lean /path/to/lean')
         result = score_campaign(args.campaign, args.keys, args.output, runner,
                                 arms=tuple(args.arms.split(',')), prove=args.prove)
     except (FidelityError, OSError, ValueError, AttributeError, ImportError) as exc:

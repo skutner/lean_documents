@@ -357,15 +357,25 @@ class ProfileStaticIntegrationTests(ProfileFixtures, unittest.TestCase):
             sb.load(self.root)
 
 
-@unittest.skipIf(sys.platform == 'darwin' and not os.environ.get('AUDIT_TEST_LEAN'),
-                 'macOS has no Lean; run the sb-integration Linux stream')
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
+from lean_location import lean_path
+
+
+@unittest.skipUnless(lean_path().is_file() or sys.platform.startswith('linux'),
+                     'Lean toolchain is not installed and AUDIT_TEST_LEAN is unset')
 class ProfileLeanIntegrationTests(ProfileFixtures, unittest.TestCase):
     def setUp(self):
-        self.lean = os.environ.get('AUDIT_TEST_LEAN')
-        self.assertTrue(self.lean and Path(self.lean).is_file(), 'Linux requires AUDIT_TEST_LEAN')
-        self.assertIsNotNone(shutil.which('bwrap'), 'Linux requires reviewed no-network Bubblewrap')
-        self.prefix = (shutil.which('bwrap'), '--unshare-net', '--die-with-parent',
-                       '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--')
+        self.lean = str(lean_path())
+        self.assertTrue(Path(self.lean).is_file(), 'Lean executable is required')
+        if sys.platform.startswith('linux'):
+            self.assertIsNotNone(shutil.which('bwrap'), 'Linux requires reviewed no-network Bubblewrap')
+            self.prefix = (shutil.which('bwrap'), '--unshare-net', '--die-with-parent',
+                           '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--')
+        else:
+            self.assertTrue(os.path.isfile('/usr/bin/sandbox-exec') and os.access('/usr/bin/sandbox-exec', os.X_OK),
+                            'macOS requires /usr/bin/sandbox-exec')
+            self.prefix = 'seatbelt'
 
     def check_args(self):
         return SimpleNamespace(workspace=self.root, lean=self.lean, timeout=10, command_prefix=self.prefix)
