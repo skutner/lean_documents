@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "task": "prompts/task.md",
+  "arms": [
+    {"id": "plain", "label": "The same agent with no skill and no Lean", "skill": false, "lean": false, "prompt": "prompts/plain.md"},
+    {"id": "skill-lean", "label": "Evidence-to-Proof Review with Lean (legacy)", "skill": true, "lean": true, "prompt": "prompts/skill-lean.md"},
+    {"id": "skill-lean-compact", "label": "Low-ceremony binary-preflight and single-file Lean 4.24.0 audit", "skill": true, "lean": true, "compact_lean": true, "prompt": "prompts/skill-lean-compact.md"},
+    {"id": "skill-lean-source-bound", "label": "Evidence-to-Proof Review with Lean and the source-bound formalization profile", "skill": true, "lean": true, "source_bound": true, "prompt": "prompts/skill-lean-source-bound.md"}
+  ]
+}

@@ -41,6 +41,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blindness  # noqa: E402
+import compact_lean_verify  # noqa: E402
 
 RUNNER_VERSION = 1
 HERE = Path(__file__).resolve().parent
@@ -78,6 +79,7 @@ SKILL_BASELINE_FILES = (
 )
 SKILL_IGNORE = ('__pycache__', '*.pyc', '.lake')
 SOURCE_BOUND_REQUIRED = ('scripts/source_bound_audit.py', 'references/source-bound.md', 'assets/source_bound')
+COMPACT_REQUIRED = ('scripts/preflight_dossier.py',)
 FIDELITY_FAMILIES = ('approvals', 'deadlines', 'ledger', 'packet', 'casework', 'procurement')
 FIDELITY_MARKERS = re.compile(
     rb'\b(?:Approvals|Deadlines|Ledger|Packet|Casework|Procurement)\s*\.\s*(?:Reference|Material)\b|'
@@ -129,18 +131,29 @@ def is_source_bound_path(relative):
             or relative == 'references/source-bound.md')
 
 
+def is_compact_path(relative):
+    """Whether a skill-relative POSIX path belongs to the opt-in compact binary-preflight profile."""
+    return relative == 'scripts/preflight_dossier.py'
+
+
 def has_source_bound(skill):
     return any((Path(skill) / name).exists() for name in SOURCE_BOUND_REQUIRED)
 
 
+def has_compact_profile(skill):
+    return any((Path(skill) / name).exists() for name in COMPACT_REQUIRED)
+
+
 @contextlib.contextmanager
 def skill_folder(arm, skill):
-    """The skill folder to stage for one arm. An arm that opts in with "source_bound" gets the folder as it is. Every
-    other arm gets the skill as it was before the profile: a folder that holds the profile is copied without the
-    profile files and with the original `markdown_audit.py`, and one that does not is used as it is. The copy lives
-    outside every agent root and is removed when the staging or hashing that needed it is done."""
+    """The skill folder to stage for one arm. An arm that opts in with "source_bound" gets the folder as it is.
+    An arm that opts in with "compact_lean" gets the baseline skill plus the compact preflight helper. Every
+    other arm gets the skill as it was before opt-in profiles: copied without profile files and with the
+    original `markdown_audit.py` and `audit.py`. The copy lives outside every agent root and is removed when
+    the staging or hashing that needed it is done."""
     skill = Path(skill)
-    if arm.get('source_bound') or not has_source_bound(skill):
+    compact = bool(arm.get('compact_lean'))
+    if arm.get('source_bound') or (not has_source_bound(skill) and (compact or not has_compact_profile(skill))):
         yield skill
         return
     for _, baseline_file in SKILL_BASELINE_FILES:
@@ -151,7 +164,10 @@ def skill_folder(arm, skill):
     def ignore(directory, names):
         base = Path(directory).relative_to(skill).as_posix()
         prefix = '' if base == '.' else base + '/'
-        return set(plain(directory, names)) | {name for name in names if is_source_bound_path(prefix + name)}
+        return set(plain(directory, names)) | {
+            name for name in names
+            if is_source_bound_path(prefix + name) or (not compact and is_compact_path(prefix + name))
+        }
     with tempfile.TemporaryDirectory(prefix='skill-view-') as scratch:
         view = Path(scratch) / 'skill'
         shutil.copytree(skill, view, symlinks=True, ignore=ignore)
@@ -195,6 +211,9 @@ def load_arms(path=HERE / 'arms.json', python=None):
         source_bound = spec.get('source_bound', False)
         if type(source_bound) is not bool or (source_bound and not (spec['skill'] and spec['lean'])):
             raise RunError(f'Arm {ident} needs boolean "source_bound" and both skill and Lean when enabled')
+        compact_lean = spec.get('compact_lean', False)
+        if type(compact_lean) is not bool or (compact_lean and not (spec['skill'] and spec['lean'])):
+            raise RunError(f'Arm {ident} needs boolean "compact_lean" and both skill and Lean when enabled')
         method = (path.parent / spec['prompt']).read_text(encoding='utf-8')
         fingerprint_parts = [RUNNER_VERSION, ident, spec['skill'], spec['lean'], method, task]
         interfaces = {}
@@ -208,6 +227,8 @@ def load_arms(path=HERE / 'arms.json', python=None):
                                       'interfaces': {f: sha_bytes(b) for f, b in interfaces.items()}})
         if source_bound:
             fingerprint_parts.append({'source_bound': True})
+        if compact_lean:
+            fingerprint_parts.append({'compact_lean': True})
         fingerprint = sha_bytes(json.dumps(fingerprint_parts).encode())
         arms[ident] = {'id': ident, 'label': spec.get('label', ident), 'skill': spec['skill'], 'lean': spec['lean'],
                        'method': method, 'task': task, 'fingerprint': fingerprint}
@@ -215,6 +236,8 @@ def load_arms(path=HERE / 'arms.json', python=None):
             arms[ident].update(fidelity_interface=True, interfaces=interfaces)
         if source_bound:
             arms[ident]['source_bound'] = True
+        if compact_lean:
+            arms[ident]['compact_lean'] = True
     return arms
 
 
@@ -435,7 +458,7 @@ def findings_from(rows, anchors, lean):
     return findings, stripped
 
 
-def build_bundle(bundle, report, sources, sheet, lean, *, source_bound=None):
+def build_bundle(bundle, report, sources, sheet, lean, *, source_bound=None, compact_lean=None):
     """Write what scorecard.py reads, from the original report and sources, never from the agent's copies.
     A review without a valid sheet gets no findings file, which the scorer lists as a missing run."""
     ledger = paragraphs(Path(report).read_text(encoding='utf-8'))
@@ -448,6 +471,10 @@ def build_bundle(bundle, report, sources, sheet, lean, *, source_bound=None):
         demoted = gate_source_bound_findings(findings, anchors, source_bound)
         stripped += demoted
         write_json(bundle / 'source-bound-verification.json', source_bound)
+    if compact_lean is not None:
+        demoted = compact_lean_verify.gate_compact_findings(findings, compact_lean)
+        stripped += demoted
+        write_json(bundle / 'compact-lean-verification.json', compact_lean)
     if valid:
         write_json(bundle / 'findings.json', findings)
     return {'findings': len(findings), 'formal_claims_stripped': stripped, 'claims_in_report': len(anchors)}
@@ -588,12 +615,32 @@ def check_home_template(template):
     return {path.relative_to(template).as_posix(): sha_bytes(path.read_bytes()) for path in found}
 
 
-def open_home(template, arena):
+def open_home(template, arena, *, agent=None):
     """Copy the login into a new home for one review. Returns the home and the hashes of what was copied."""
     listed = check_home_template(template)
     home = Path(arena) / ('home-' + uuid.uuid4().hex[:16])
     try:
         shutil.copytree(template, home)
+        if agent == 'claude' and sys.platform == 'darwin':
+            # Claude Code >=2.1 hardcodes /tmp/claude-<uid> on macOS and fails with EEXIST when that host
+            # path is hidden by ALA Seatbelt; point CLAUDE_CODE_TMPDIR at a private dir inside this home.
+            settings_path = home / '.claude' / 'settings.json'
+            if settings_path.is_file() and not settings_path.is_symlink():
+                try:
+                    settings = json.loads(settings_path.read_text(encoding='utf-8'))
+                except ValueError:
+                    settings = None
+                if isinstance(settings, dict) and not (isinstance(settings.get('env'), dict)
+                                                       and settings['env'].get('CLAUDE_CODE_TMPDIR')):
+                    tmp_dir = home / 'tmp'
+                    tmp_dir.mkdir(mode=0o700, exist_ok=True)
+                    env_map = dict(settings.get('env')) if isinstance(settings.get('env'), dict) else {}
+                    env_map['CLAUDE_CODE_TMPDIR'] = str(tmp_dir.resolve())
+                    settings['env'] = env_map
+                    data = (json.dumps(settings) + '\n').encode('utf-8')
+                    settings_path.write_bytes(data)
+                    settings_path.chmod(0o600)
+                    listed['.claude/settings.json'] = sha_bytes(data)
     except BaseException:
         # A copy that failed half way may hold part of the login: it goes, and only this one, never another home.
         if home.is_dir() and not home.is_symlink():
@@ -911,21 +958,23 @@ def acquire_lock(out):
 
 def skill_hashes(context):
     """The hash of the skill as the arms that do not opt in are staged it, and, only when an arm opts in to the
-    source-bound profile, the hash of the whole folder (None otherwise, so an older campaign still matches)."""
+    source-bound or compact profile, that profile's tree hash (None otherwise, so older campaigns still match)."""
     skill = context.get('skill')
     if not skill:
-        return None, None
+        return None, None, None
     arms = [context['arms'][ident] for ident in context['arm_ids'] if context['arms'][ident]['skill']]
     opted = any(arm.get('source_bound') for arm in arms)
+    opted_compact = any(arm.get('compact_lean') for arm in arms)
     whole = skill_tree_hash({'source_bound': True}, skill) if opted else None
-    plain = [arm for arm in arms if not arm.get('source_bound')]
-    return (skill_tree_hash(plain[0], skill) if plain else whole), whole
+    compact_hash = skill_tree_hash({'compact_lean': True}, skill) if opted_compact else None
+    plain = [arm for arm in arms if not arm.get('source_bound') and not arm.get('compact_lean')]
+    return (skill_tree_hash(plain[0], skill) if plain else (whole or compact_hash)), whole, compact_hash
 
 
 def freeze(context):
     """Everything that must not change between the first review of a campaign and the last. The Python toolchain
     is recorded only when it is the interpreter in use; with a system interpreter the record is as it always was."""
-    skill_sha256, whole_skill_sha256 = skill_hashes(context)
+    skill_sha256, whole_skill_sha256, compact_skill_sha256 = skill_hashes(context)
     frozen = {'schema_version': 1, 'runner_version': RUNNER_VERSION,
             'agent': context['selection']['agent'], 'model': context['selection'].get('model') or '',
             'effort': context['selection'].get('effort') or '', 'minutes': context['minutes'],
@@ -945,6 +994,8 @@ def freeze(context):
         frozen['python'] = {key: context['python'][key] for key in ('path', 'root', 'version')}
     if whole_skill_sha256:
         frozen['skill_source_bound_sha256'] = whole_skill_sha256
+    if compact_skill_sha256:
+        frozen['skill_compact_sha256'] = compact_skill_sha256
     return frozen
 
 
@@ -1327,6 +1378,26 @@ def verify_interface_submission(bundle, arm, dossier_name, lean_path):
 
 # ---------- One review ----------
 
+def verify_compact_lean_submission(bundle, lean_info, changed):
+    """Verify `work/models/Audit.lean` via lexical filter + no-network Seatbelt Lean 4.24.0 kernel replay."""
+    agent_root = Path(bundle) / 'agent'
+    if changed:
+        return {'status': 'input_mismatch', 'replay_ok': False, 'theorems': {},
+                'detail': 'Supplied case files changed: ' + ', '.join(changed)}
+    data = read_plain(agent_root, 'work/models/Audit.lean', compact_lean_verify.MAX_MODEL_BYTES, single_link=True)
+    if data is None:
+        return {'status': 'missing', 'replay_ok': False, 'theorems': {},
+                'detail': 'work/models/Audit.lean is absent, oversized, or not a regular single-link file.'}
+    if not _real_lean_available(lean_info) or not probe_platform_ready():
+        return {'status': 'checker_unavailable', 'replay_ok': False, 'theorems': {},
+                'detail': 'Pinned Lean 4.24.0 and a host sandbox are required.'}
+    out_dir = Path(bundle) / 'compact-lean-verification'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    copied = out_dir / 'Audit.lean'
+    copied.write_bytes(data)
+    return compact_lean_verify.verify_lean_file(copied, Path(lean_info['path']), timeout=120, temp_parent=REPO / 'tmp')
+
+
 def archive_review(context, unit, record, result, home=None, listed=None):
     """Take a finished or abandoned review out of the arena, build its bundle and write its record."""
     arm, opaque = context['arms'][unit['arm']], record['opaque_id']
@@ -1336,24 +1407,30 @@ def archive_review(context, unit, record, result, home=None, listed=None):
     login_changed = close_home(home, listed, bundle / 'agent-home') if home else []
     run = Path(record['arena_run'])
     source_bound_arm = arm.get('source_bound', False)
+    compact_lean_arm = arm.get('compact_lean', False)
+    strict_links = source_bound_arm or compact_lean_arm
     if run.is_dir() and not run.is_symlink():
-        reclaim(run, single_link=source_bound_arm)
+        reclaim(run, single_link=strict_links)
         shutil.move(str(run), str(bundle / 'agent'))
     scored = result['ended'] in ('exit_0', 'timeout', 'exit_nonzero')
-    sheet = (read_sheet(bundle / 'agent', single_link=source_bound_arm)
+    sheet = (read_sheet(bundle / 'agent', single_link=strict_links)
              if scored else {'status': 'not_read', 'rows': [], 'dropped': 0})
     changed = []
     for relative, digest in sorted(record['case_files'].items()):
-        data = read_plain(bundle / 'agent', relative, CASE_FILE_LIMIT, single_link=source_bound_arm)
+        data = read_plain(bundle / 'agent', relative, CASE_FILE_LIMIT, single_link=strict_links)
         if data is None or sha_bytes(data) != digest:
             changed.append(relative)
     formal_extra = {}
     source_bound = None
+    compact_lean = None
     if scored and source_bound_arm:
         source_bound = verify_source_bound_submission(bundle, context.get('lean'), record['case_files'], changed)
         formal_extra['source_bound_verification'] = source_bound
+    if scored and compact_lean_arm:
+        compact_lean = verify_compact_lean_submission(bundle, context.get('lean'), changed)
+        formal_extra['compact_lean_verification'] = compact_lean
     built = build_bundle(bundle, dossier['variants'][unit['variant']], dossier['sources'], sheet, arm['lean'],
-                         source_bound=source_bound)
+                         source_bound=source_bound, compact_lean=compact_lean)
     if scored and arm.get('fidelity_interface') and _real_lean_available(context.get('lean')):
         iface_check = verify_interface_submission(bundle, arm, unit['dossier'], context['lean']['path'])
         if iface_check is not None:
@@ -1386,7 +1463,8 @@ def run_unit(context, unit):
                    ([context['home_template']] if context.get('home_template') else []),
                    [text] + ([arm['interfaces'][family]] if family else []))
     # Everything that can fail before the agent exists happens before staging: once a review is staged it is final.
-    home, listed = open_home(context['home_template'], context['arena']) if context.get('home_template') else (None, None)
+    home, listed = (open_home(context['home_template'], context['arena'], agent=context['selection']['agent'])
+                    if context.get('home_template') else (None, None))
     try:
         with skill_folder(arm, context['skill']) if arm['skill'] else contextlib.nullcontext() as skill:
             record = blindness.stage_case(
@@ -1937,7 +2015,8 @@ def probe_arm(context, arm):
                         encoding='utf-8')
         os.chmod(shim, 0o755)
         (run / 'instructions.md').write_text('Model-free sandbox probe. The simulated agent ignores this text.\n', encoding='utf-8')
-        home, listed = open_home(context['home_template'], arena) if context.get('home_template') else (None, None)
+        home, listed = (open_home(context['home_template'], arena, agent=context['selection']['agent'])
+                        if context.get('home_template') else (None, None))
         command = [context['node']] + ala_arguments(context['ala']['entry'], {'agent': 'codex'}, run,
                                                     lean['root'] if lean and arm['lean'] else None, home, None,
                                                     python['root'] if python else None)
@@ -1994,8 +2073,11 @@ def build_context(args, need_ala):
     python = toolchain_python()       # None with a system interpreter: then nothing about Python changes
     arm_ids = [name for name in args.arms.split(',') if name]
     arms_file = args.arms_file
-    if arms_file == HERE / 'arms.json' and any(name in {'skill-lean-interface', 'skill-lean-source-bound'} for name in arm_ids):
-        arms_file = HERE / 'arms-fidelity.json'
+    if arms_file == HERE / 'arms.json':
+        if 'skill-lean-compact' in arm_ids:
+            arms_file = HERE / 'arms-compact.json'
+        elif any(name in {'skill-lean-interface', 'skill-lean-source-bound'} for name in arm_ids):
+            arms_file = HERE / 'arms-fidelity.json'
     arms = load_arms(arms_file, python)
     for name in arm_ids:
         if name not in arms:
@@ -2038,6 +2120,11 @@ def build_context(args, need_ala):
         missing = [name for name in SOURCE_BOUND_REQUIRED if not (context['skill'] / name).exists()]
         if missing:
             raise RunError('An arm that opts in to "source_bound" needs a skill folder with the profile; missing: ' +
+                           ', '.join(missing))
+    if any(arms[i].get('compact_lean') for i in arm_ids):
+        missing = [name for name in COMPACT_REQUIRED if not (context['skill'] / name).exists()]
+        if missing:
+            raise RunError('An arm that opts in to "compact_lean" needs a skill folder with the preflight helper; missing: ' +
                            ', '.join(missing))
     if any(arms[i]['lean'] for i in arm_ids):
         if not args.lean:

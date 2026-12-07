@@ -84,7 +84,8 @@ class BaselineTests(unittest.TestCase):
         """Everything the profile added is recognised, and every other file is one the original folder had."""
         current = folder_files(SKILL)
         added = sorted(set(current) - set(MANIFEST['files']))
-        self.assertEqual(added, profile_files())
+        expected_added = sorted(profile_files() + [name for name in current if run_blind.is_compact_path(name)])
+        self.assertEqual(added, expected_added)
         self.assertTrue({'scripts/source_bound_audit.py', 'references/source-bound.md',
                          'assets/source_bound/Types.lean'} <= set(added))
         changed = sorted(name for name in MANIFEST['files'] if current.get(name) != MANIFEST['files'][name])
@@ -164,8 +165,9 @@ class StagingTests(unittest.TestCase):
         self.assertTrue(set(profile_files()) <= set(files))
         self.assertNotEqual(files[AUDIT], MANIFEST['files'][AUDIT])
         self.assertNotEqual(files[PRODUCT_AUDIT], MANIFEST['files'][PRODUCT_AUDIT])
+        compact_files = [name for name in files if run_blind.is_compact_path(name)]
         self.assertEqual({name for name in files if files[name] != MANIFEST['files'].get(name)},
-                         set(profile_files()) | set(BASELINE_RESTORED))
+                         set(profile_files()) | set(compact_files) | set(BASELINE_RESTORED))
         # The campaign records the skill as the original arms saw it, and the whole folder for the opt-in arm.
         stored = json.loads((campaign.out / 'campaign.json').read_text())
         self.assertEqual(stored['skill_sha256'], seen[PLAIN_ARMS[0]][0][1])
